@@ -1,4 +1,4 @@
-import { resolveEffort } from './mapping';
+import { defaultEffort, modelEfforts, resolveEffort } from './mapping';
 
 export type Json = Record<string, any>;
 export type Model = {
@@ -6,6 +6,8 @@ export type Model = {
   display_name: string;
   context_window: number;
   use_responses_lite?: boolean;
+  input_modalities?: string[];
+  supports_search_tool?: boolean;
   supported_reasoning_levels?: { effort: string }[];
 };
 export class Problem extends Error {
@@ -23,7 +25,7 @@ export const blocks = (x: any): Json[] =>
 const wireName = (name: string) =>
   /^[a-zA-Z0-9_-]{1,64}$/.test(name) ? name : 'ccb_' + hash(name).slice(0, 40);
 
-function inputPart(b: Json, assistant = false): Json {
+function inputPart(b: Json, model: Model, assistant = false): Json {
   if (b.type === 'text' && typeof b.text === 'string')
     return { type: assistant ? 'output_text' : 'input_text', text: b.text };
   if (b.type === 'tool_reference') return { type: 'input_text', text: `Tool available: ${b.tool_name}` };
@@ -32,6 +34,8 @@ function inputPart(b: Json, assistant = false): Json {
     b.source?.type === 'base64' &&
     /^image\/(jpeg|png|gif|webp)$/.test(b.source.media_type)
   ) {
+    if (model.input_modalities && !model.input_modalities.includes('image'))
+      throw new Problem(`${model.slug} does not accept images. Choose an image-capable model.`);
     return {
       type: 'input_image',
       image_url: `data:${b.source.media_type};base64,${b.source.data}`,
@@ -94,8 +98,7 @@ export function translate(body: Json, model: Model, affinity: string) {
   const input: Json[] = [];
   const names = new Map<string, string>();
   const referenced = new Set<string>();
-  const boundaries: Json[] = [];
-  const system = blocks(body.system).map((b) => inputPart(b));
+  const system = blocks(body.system).map((b) => inputPart(b, model));
   if (!Array.isArray(body.messages)) throw new Problem('Expected a Messages request');
   for (const message of body.messages) {
     const { role } = message;
@@ -114,17 +117,14 @@ export function translate(body: Json, model: Model, affinity: string) {
         flush();
         const result = blocks(b.content);
         for (const part of result) if (part.type === 'tool_reference') referenced.add(part.tool_name);
-        const content = result.map((part) => inputPart(part));
+        const content = result.map((part) => inputPart(part, model));
         if (b.is_error) content.unshift({ type: 'input_text', text: 'Tool execution failed:' });
         const output = content.every((p) => p.type === 'input_text')
           ? content.map((p) => p.text).join('\n')
           : content;
         input.push({ type: 'function_call_output', call_id: b.tool_use_id, output });
       } else {
-        const part = inputPart(b, role === 'assistant');
-        if (role === 'user' && b.cache_control?.type === 'ephemeral' && part.type === 'input_text')
-          boundaries.push(part);
-        parts.push(part);
+        parts.push(inputPart(b, model, role === 'assistant'));
       }
     }
     flush();
@@ -139,6 +139,8 @@ export function translate(body: Json, model: Model, affinity: string) {
     if (t.type === 'web_search_20250305' && t.name === 'web_search' && !t.input_schema) {
       if (hostedSearch || Object.keys(t).some((k) => !['type', 'name', 'cache_control'].includes(k)))
         throw new Problem('This hosted search policy cannot be preserved on Codex.');
+      if (model.supports_search_tool === false)
+        throw new Problem(`${model.slug} does not support hosted web search.`);
       hostedSearch = true;
       continue;
     }
@@ -164,6 +166,7 @@ export function translate(body: Json, model: Model, affinity: string) {
     stream: true,
     instructions: system.map((b) => b.text).join('\n\n'),
     input,
+    // Responses Lite does not guarantee support for explicit cache options or breakpoints.
     prompt_cache_key: affinity,
     include: ['reasoning.encrypted_content'],
     tools:
@@ -173,26 +176,18 @@ export function translate(body: Json, model: Model, affinity: string) {
     parallel_tool_calls: !body.tool_choice?.disable_parallel_tool_use,
   };
   if (hostedSearch) request.tools.push({ type: 'web_search' });
-  // Preserve the implicit write slot. Never turn a Claude hour into a paid 12h write.
-  if (boundaries.length && model.use_responses_lite) {
-    request.prompt_cache_options = { mode: 'implicit', ttl: '30m' };
-    for (const part of boundaries.slice(-3)) part.prompt_cache_breakpoint = { mode: 'explicit' };
-  }
   const choice = body.tool_choice;
   if (choice?.type === 'tool' && hostedSearch && choice.name === 'web_search')
     request.tool_choice = { type: 'web_search' };
   else if (choice?.type === 'tool') {
     if (!names.has(wireName(choice.name))) throw new Problem('Requested tool unavailable');
-    request.tool_choice = {
-      type: 'function',
-      name: wireName(choice.name),
-      ...(model.use_responses_lite ? { namespace: 'functions' } : {}),
-    };
+    // Lite namespaces tool definitions and replayed calls, but selects by name alone.
+    request.tool_choice = { type: 'function', name: wireName(choice.name) };
   } else if (choice?.type === 'any') request.tool_choice = 'required';
   else if (choice?.type === 'none') request.tool_choice = 'none';
   const level = resolveEffort(
-    body.output_config?.effort,
-    model.supported_reasoning_levels?.map((l) => l.effort) ?? ['low', 'medium', 'high'],
+    body.output_config?.effort ?? defaultEffort(model),
+    modelEfforts(model) ?? ['low', 'medium', 'high'],
   );
   if (level.kind === 'unsupported') throw new Problem('Unsupported reasoning effort');
   if (level.kind === 'mapped') request.reasoning = { effort: level.effort };

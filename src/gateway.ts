@@ -1,3 +1,4 @@
+import { defaultEffort, modelEfforts } from './mapping';
 import { mapUsage } from './cache';
 import { join } from 'node:path';
 import { writeFileSync, renameSync } from 'node:fs';
@@ -137,6 +138,8 @@ export async function launchGateway(
             created_at: '2026-01-01T00:00:00Z',
             context_window: m.context_window,
             max_input_tokens: m.context_window,
+            default_reasoning_level: defaultEffort(m),
+            supported_reasoning_levels: modelEfforts(m)?.map((effort) => ({ effort })),
           }));
           if (path !== '/v1/models') {
             const id = decodeURIComponent(path.slice(11));

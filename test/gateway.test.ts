@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { launchGateway } from '../src/gateway';
-import { Transport } from '../src/transport';
+import { Transport, upstreamError } from '../src/transport';
 import { translate, finalContent, type Json } from '../src/protocol';
 import { safeguards } from '../src/review';
 
@@ -12,6 +12,7 @@ const model = {
   display_name: 'Test',
   visibility: 'list',
   use_responses_lite: true,
+  supported_reasoning_levels: ['low', 'medium', 'high', 'ultra'].map((effort) => ({ effort })),
   context_window: 200000,
 };
 const prompt = { model: model.slug, messages: [{ role: 'user', content: 'hi' }] };
@@ -352,25 +353,19 @@ test('deferred Chrome tools, long names, and screenshots round trip without exec
   expect(() => finalContent(completed([call]).response, names)).toThrow();
 });
 
-test('cache hints use standard lifetime and leave room for the implicit write', () => {
+test('Claude cache hints preserve text and affinity without unsupported Lite cache parameters', () => {
   const body = {
     messages: [
       {
         role: 'user',
-        content: Array.from({ length: 5 }, (_, i) => ({
-          type: 'text',
-          text: String(i),
-          cache_control: { type: 'ephemeral' },
-        })),
+        content: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }],
       },
     ],
   };
-  expect(translate(prompt, model, 'k').request.prompt_cache_options).toBeUndefined();
-  const req = translate(body, model, 'k').request;
-  expect(req.prompt_cache_options).toEqual({ mode: 'implicit', ttl: '30m' });
-  expect(
-    req.input[0].content.filter((x: Json) => x.prompt_cache_breakpoint).map((x: Json) => x.text),
-  ).toEqual(['2', '3', '4']);
+  const req = translate(body, { ...model, slug: 'gpt-6.3-astra' }, 'k').request;
+  expect(req.prompt_cache_key).toBe('k');
+  expect(req).not.toHaveProperty('prompt_cache_options');
+  expect(req.input[0].content).toEqual([{ type: 'input_text', text: 'hi' }]);
 });
 
 test('a reviewer receives final host arguments and sends an action-bound flag in the SSE delta', async () => {
@@ -404,4 +399,58 @@ test('no missing, invalid or duplicate review can become an approval', async () 
     expect(answer?.[0].status.tool_uses.a.type).toBe('unavailable');
   }
   expect((await safeguards(body, content))?.[0].status.type).toBe('unsupported');
+});
+
+test('model listing and live request agree on the supported medium default', async () => {
+  const f = await fixture();
+  try {
+    const entry = await (await fetch(f.url + '/v1/models/gpt-test')).json();
+    expect(entry.default_reasoning_level).toBe('medium');
+    expect(entry.supported_reasoning_levels.map((l: Json) => l.effort)).toEqual(['low', 'medium', 'high']);
+    expect((await f.post(prompt)).ok).toBe(true);
+    expect(f.seen[0].body.reasoning.effort).toBe('medium');
+  } finally {
+    await f.close();
+  }
+});
+
+test('explicit effort wins and missing or incompatible catalogs leave the default to Codex', () => {
+  for (const effort of ['low', 'high']) {
+    const body = { ...prompt, output_config: { effort } };
+    expect(translate(body, model, 'k').request.reasoning.effort).toBe(effort);
+  }
+  for (const levels of [undefined, [], [{ effort: 'low' }]]) {
+    const m = { ...model, supported_reasoning_levels: levels };
+    expect(translate(prompt, m, 'k').request.reasoning).toBeUndefined();
+  }
+});
+
+test('forced tool uses only the wire name, even with Lite namespaces', () => {
+  const name = 'a'.repeat(70);
+  const body = { ...prompt, tools: [{ ...tool, name }], tool_choice: { type: 'tool', name } };
+  const { request } = translate(body, model, 'k');
+  expect(request.tools[0].type).toBe('namespace');
+  expect(request.tool_choice).toEqual({ type: 'function', name: request.tools[0].tools[0].name });
+});
+
+test('unsupported image and hosted search inputs fail locally without blocking local tools', () => {
+  const limited = { ...model, input_modalities: ['text'], supports_search_tool: false };
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'abc' } };
+  const search = { type: 'web_search_20250305', name: 'web_search' };
+  for (const block of [image, { type: 'tool_result', tool_use_id: 'x', content: [image] }]) {
+    const messages = [{ role: 'user', content: [block] }];
+    expect(() => translate({ messages }, limited, 'k')).toThrow('does not accept images');
+  }
+  expect(() => translate({ ...prompt, tools: [search] }, limited, 'k')).toThrow('hosted web search');
+  const local = { ...prompt, tools: [{ ...tool, name: 'WebSearch' }] };
+  expect(translate(local, limited, 'k').names.has('WebSearch')).toBe(true);
+});
+
+test('400 errors identify known parameters without echoing upstream details', () => {
+  const error = { code: 'invalid_parameter', param: 'prompt_cache_options', message: 'private' };
+  expect(upstreamError({ error }, 400).message).toContain('prompt_cache_options');
+  const message = '[ObjectParam] [tool_choice.namespace] [unknown_parameter] private';
+  expect(upstreamError({ error: { message } }, 400).message).toContain('tool_choice.namespace');
+  expect(upstreamError({ error: { message } }, 400).message).not.toContain('private');
+  expect(upstreamError({ error: { ...error, param: 'private' } }, 400).message).not.toContain('private');
 });

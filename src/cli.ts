@@ -1,3 +1,4 @@
+import { defaultEffort } from './mapping';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,7 +30,7 @@ async function main(args: string[]) {
     const options = gateway.catalog.map((m) => ({
       model: m.slug,
       label: m.display_name,
-      description: 'Codex · ChatGPT plan',
+      description: defaultEffort(m) ? 'Codex · ChatGPT plan · medium by default' : 'Codex · ChatGPT plan',
     }));
     const flags = ['--plugin-dir', mod];
     if (options.length && !args.some((a) => a === '--settings' || a.startsWith('--settings='))) {

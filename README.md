@@ -17,6 +17,8 @@ ccb --resume
 
 Use `/model` to switch models. Choose **this session only** to avoid changing your saved default. `/usage` keeps Claude's panel and adds a Codex notice. `/ccb` shows the model list, token counts, cache activity, reviewer calls and reported limits. Run `claude` directly for an unwrapped session.
 
+For Codex models, ccb defaults to medium effort when the local Codex catalog lists it. Otherwise the provider chooses the default. An explicit Claude Code effort takes precedence and can be lowered to a supported level. The model picker shows the medium default, and `/ccb` shows the effort used on the last request.
+
 ## What crosses the bridge
 
 - **Claude models:** native requests go to Anthropic with Claude's existing credentials. Don't use `ccb` if your organization requires a custom gateway; the launcher sets its own base URL for the child process.
@@ -35,4 +37,4 @@ bun run build
 bun test
 ```
 
-The tests use mock providers. GitHub Actions builds and tests all six platforms natively. Push a version tag such as `0.1.0` to publish the archives and checksums together.
+The tests use mock providers. GitHub Actions builds and tests all six platforms natively. Push a version tag such as `0.1.1` to publish the archives and checksums together.

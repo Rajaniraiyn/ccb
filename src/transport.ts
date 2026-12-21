@@ -33,8 +33,16 @@ export function upstreamError(data: Json, status = 502) {
   if (status === 401 || code === 'invalid_token')
     return new Problem('Codex login expired. Run codex login.', 401, 'authentication_error');
   const safe = /^[a-z_0-9.-]{1,80}$/.test(code) ? code : '';
+  // Some validation errors put the field in a bracketed prefix. Never echo the message.
+  const field = err?.param ?? (typeof err?.message === 'string'
+    ? /^\[\w+\] \[([^\]]+)\]/.exec(err.message)?.[1]
+    : undefined);
+  const param = status === 400 && typeof field === 'string' &&
+    /^(?:prompt_cache_options|prompt_cache_key|tool_choice|tools|input|reasoning|text|include|parallel_tool_calls|previous_response_id|model)(?:\.(?:namespace|name|type|format|effort|context|schema))?$/.test(field)
+    ? ` on ${field}`
+    : '';
   return new Problem(
-    `Codex request failed (${status}${safe ? `: ${safe}` : ''}).`,
+    `Codex request failed (${status}${safe ? `: ${safe}` : ''}${param}).`,
     status === 400 ? 400 : 502,
     'api_error',
   );

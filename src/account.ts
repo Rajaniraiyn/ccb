@@ -1,3 +1,4 @@
+import { version } from '../package.json';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { hash, Problem, type Model } from './protocol';
@@ -7,7 +8,7 @@ export function codexHeaders(login: Login) {
   return {
     Authorization: `Bearer ${login.token}`,
     'ChatGPT-Account-Id': login.account,
-    'User-Agent': 'ccb/0.1.0',
+    'User-Agent': `ccb/${version}`,
     originator: 'ccb',
   };
 }
@@ -38,12 +39,16 @@ export async function models(home: string): Promise<Model[]> {
           context_window,
           use_responses_lite,
           supported_reasoning_levels,
+          input_modalities,
+          supports_search_tool,
         }: Model) => ({
           slug,
           display_name,
           context_window,
           use_responses_lite,
           supported_reasoning_levels,
+          input_modalities,
+          supports_search_tool,
         }),
       );
   } catch {
@@ -70,7 +75,7 @@ async function sessionToken(home: string, refresh: boolean) {
     send({
       id: 1,
       method: 'initialize',
-      params: { clientInfo: { name: 'ccb', title: 'CCB', version: '0.1.0' } },
+      params: { clientInfo: { name: 'ccb', title: 'CCB', version } },
     });
     let rest = '';
     const decoder = new TextDecoder();
