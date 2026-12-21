@@ -85,6 +85,12 @@ export const register: Register = (on) => {
       `Input ${s.input} · cache read ${s.cached} · cache write ${s.written} · output ${s.output}`,
       s.lifetimes ? `Last writes: 30m ${s.lifetimes['30m']} · 12h ${s.lifetimes['12h']}` : '',
       `Auto reviews: ${s.reviews}${s.reviewer ? ` via ${s.reviewer}` : ''} (${s.reviewTokens} tokens) · images: ${s.images}`,
+      s.reviewedCalls
+        ? `Tool decisions: ${s.reviewedCalls} total · ${s.flaggedCalls} flagged · ${s.unavailableCalls} unavailable`
+        : '',
+      s.reviewedCalls
+        ? `Last reviewed turn: model ${s.lastReviewedModelMs} ms · review ${s.lastReviewMs} ms`
+        : '',
       `Models: ${s.models.join(', ') || 'open Codex to populate its catalog, then restart ccb'}`,
       'Claude usage: /usage',
     ]

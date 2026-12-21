@@ -73,6 +73,9 @@ export async function launchGateway(
     output: 0,
     reviews: 0,
     reviewTokens: 0,
+    reviewedCalls: 0,
+    flaggedCalls: 0,
+    unavailableCalls: 0,
     images: 0,
     route: 'Ready',
   };
@@ -258,6 +261,7 @@ export async function launchGateway(
             .join('');
         };
         const run = async (events?: Events) => {
+          const started = performance.now();
           const answer = await dispatch(auth, request, lite, signal, (event) => {
             if (event.type === 'response.output_text.delta' || event.type === 'response.refusal.delta')
               events?.text(event.delta);
@@ -283,11 +287,24 @@ export async function launchGateway(
           assertActive();
           const response: Json = message(id, body.model, content, usage);
           if (stop) response.stop_reason = stop;
+          const reviewStarted = performance.now();
           response.safeguard_results = await safeguards(
             { ...body, tools: definitions },
             content,
             classify,
           );
+          const verdicts: Json[] = Object.values(
+            response.safeguard_results?.[0]?.status?.tool_uses ?? {},
+          );
+          if (verdicts.length) {
+            status.lastReviewMs = Math.round(performance.now() - reviewStarted);
+            status.lastReviewedModelMs = Math.round(reviewStarted - started);
+            status.reviewedCalls += verdicts.length;
+            for (const verdict of verdicts) {
+              if (verdict.type === 'unavailable') status.unavailableCalls++;
+              else if (verdict.outcome === 'flagged') status.flaggedCalls++;
+            }
+          }
           publish();
           assertActive();
           signal.throwIfAborted();

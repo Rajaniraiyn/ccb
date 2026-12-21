@@ -111,11 +111,16 @@ export function translate(body: Json, model: Model, affinity: string) {
   const names = new Map<string, string>();
   const referenced = new Set<string>();
   const definitions: Json[] = [...(body.tools ?? [])];
-  // Lite only accepts client tools. Use full Responses for the entire search turn,
-  // including tool definitions and replay, before submitting any request.
-  const lite = !!model.use_responses_lite && !definitions.some(isHostedSearch);
-  const declared = new Set(definitions.map((t) => t.name));
   const choice = body.tool_choice;
+  // Lite serializes calls. Let the model batch independent actions for one review
+  // when Claude permits parallel tools. Keep replay and definitions on the same wire format.
+  const batchReview =
+    definitions.length > 0 &&
+    !choice?.disable_parallel_tool_use &&
+    choice?.type !== 'none' &&
+    body.safeguards?.some((s: Json) => s.type === 'dangerous_tool_use');
+  const lite = !!model.use_responses_lite && !batchReview && !definitions.some(isHostedSearch);
+  const declared = new Set(definitions.map((t) => t.name));
   if (choice?.type === 'tool') referenced.add(choice.name);
   // References in history cannot create tools.
   function reference(part: Json, assistant = false) {

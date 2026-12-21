@@ -23,8 +23,10 @@ For Codex models, ccb defaults to medium effort when the local Codex catalog lis
 
 - **Claude models:** native requests go to Anthropic with Claude's existing credentials. Don't use `ccb` if your organization requires a custom gateway; the launcher sets its own base URL for the child process.
 - **Codex models:** the bridge uses your regular Codex login and sends instructions, history, tools and attachments to OpenAI. Switching providers can share earlier messages. Start a fresh session to keep data separate. WebSocket continuation is used for matching history, with HTTP fallback before submission. No automatic account switching or API-key fallback.
-- **Auto Mode:** when Claude requests a review of GPT tool calls, ccb uses a separate tool-free request to `codex-auto-review` if the Codex catalog marks it API-supported. Otherwise it uses the selected model. Reviews consume additional usage. A failed review returns unavailable without retrying on another model. Claude Code decides permissions. This adapter does not run the full Codex Guardian system. Check `/ccb` for the last reviewer.
+- **Auto Mode:** when Claude requests a review of GPT tool calls, ccb uses a separate tool-free request to `codex-auto-review` if the Codex catalog marks it API-supported. Otherwise it uses the selected model. Reviews consume additional usage. A failed review returns unavailable without retrying on another model. Claude Code decides permissions. This adapter does not run the full Codex Guardian system. Check `/ccb` for the reviewer, flagged and unavailable call counts, and separate model and review times for the last reviewed turn.
 - **Tools:** Claude Code retains local tool execution and permissions. Image generation asks before sending the prompt and optional size to OpenAI and saves new files under your Codex home's `generated_images/ccb` directory. Image quota applies. Basic hosted web search uses standard Responses and preserves citations when supplied. Search policies the provider cannot honor and Claude-only hosted tools require a Claude model.
+
+When Claude permits parallel tools in Auto Mode, ccb uses standard Responses so independent calls can share one review request. Each call still requires its own verdict. Review evidence keeps the current proposals, user instructions, classifier context and failed actions. Older successful calls, results and assistant text share a limited history budget. If the remaining evidence still exceeds the input limit, the review returns unavailable.
 
 Claude Code owns compaction. The launcher enables [gateway hint headers](https://code.claude.com/docs/en/llm-gateway-protocol#gateway-hint-headers) for its child unless already configured. The bridge uses these hints to separate summary requests and disable tools during compaction. With hints disabled it follows the incoming tool choice without guessing from prompt text.
 
@@ -39,4 +41,4 @@ bun run build
 bun test
 ```
 
-The tests use mock providers. GitHub Actions builds and tests all six platforms natively. Push a version tag such as `0.1.2` to publish the archives and checksums together.
+The tests use mock providers. GitHub Actions builds and tests all six platforms natively. Push a version tag such as `0.1.3` to publish the archives and checksums together.

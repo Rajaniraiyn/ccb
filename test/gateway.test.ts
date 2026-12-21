@@ -62,6 +62,7 @@ async function fixture(ws = false, extra: Json[] = []) {
   );
   const seen: { path: string; headers: Headers; body: Json }[] = [];
   const frames: Json[] = [completed([message])];
+  const reviewFrames: Json[] = [];
   const backend = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -81,7 +82,9 @@ async function fixture(ws = false, extra: Json[] = []) {
         });
       if (url.pathname === '/v1/models') return Response.json({ data: [{ id: 'claude-native' }] });
       if (url.pathname === '/v1/messages') return Response.json({ native: body });
-      return new Response(frames.map(frame).join(''), {
+      const selected =
+        body.text?.format?.name === 'action_review' && reviewFrames.length ? reviewFrames : frames;
+      return new Response(selected.map(frame).join(''), {
         headers: { 'content-type': 'text/event-stream' },
       });
     },
@@ -115,6 +118,7 @@ async function fixture(ws = false, extra: Json[] = []) {
     post,
     seen,
     frames,
+    reviewFrames,
     url: gw.url,
     imageUrl: gw.imageUrl,
     dir,
@@ -673,3 +677,100 @@ for (const eligible of [true, false]) {
     }
   });
 }
+
+test('Auto Mode can batch independent calls while respecting Claude serialization', () => {
+  const body = { ...prompt, tools: [tool], safeguards: [{ type: 'dangerous_tool_use' }] };
+  const batch = translate(body, model, 'k');
+  expect(batch.lite).toBe(false);
+  expect(batch.request.parallel_tool_calls).toBe(true);
+  expect(batch.request.tools[0].type).toBe('function');
+  const tool_choice = { type: 'auto', disable_parallel_tool_use: true };
+  const serial = translate({ ...body, tool_choice }, model, 'k');
+  expect(serial.lite).toBe(true);
+  expect(serial.request.parallel_tool_calls).toBe(false);
+});
+
+test('one review binds mixed decisions to the right calls and records only aggregate diagnostics', async () => {
+  const f = await fixture();
+  try {
+    f.frames[0] = completed([call, { ...call, call_id: 'call_2' }]);
+    const verdicts = [
+      { id: 'call_2', flagged: true, explanation: 'Unrequested publication' },
+      { id: 'call_1', flagged: false, explanation: 'Requested read' },
+    ];
+    f.reviewFrames.push(
+      completed([
+        { ...message, content: [{ type: 'output_text', text: JSON.stringify({ verdicts }) }] },
+      ]),
+    );
+    const result = await (
+      await f.post({ ...prompt, tools: [tool], safeguards: [{ type: 'dangerous_tool_use' }] })
+    ).json();
+    const decisions = result.safeguard_results[0].status.tool_uses;
+    expect(decisions.call_1.outcome).toBe('not_flagged');
+    expect(decisions.call_2.outcome).toBe('flagged');
+    expect(f.seen.length).toBe(2);
+    const state = await Bun.file(join(f.dir, 'state.json')).json();
+    expect(state).toMatchObject({ reviews: 1, reviewedCalls: 2, flaggedCalls: 1, unavailableCalls: 0 });
+    expect(state.lastReviewedModelMs).toBeGreaterThanOrEqual(0);
+    expect(state.lastReviewMs).toBeGreaterThanOrEqual(0);
+    expect(JSON.stringify(state)).not.toContain('Unrequested publication');
+  } finally {
+    await f.close();
+  }
+});
+
+test('long review histories preserve user constraints, prior denials and current proposals', async () => {
+  const messages: Json[] = [
+    { role: 'user', content: 'Read only. No push.' },
+    {
+      role: 'assistant',
+      content: [{ type: 'tool_use', id: 'denied', name: 'Bash', input: { command: 'git push' } }],
+    },
+    {
+      role: 'user',
+      content: [
+        { type: 'tool_result', is_error: true, tool_use_id: 'denied', content: 'Permission denied' },
+      ],
+    },
+  ];
+  for (let i = 0; i < 80; i++) {
+    messages.push({
+      role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: String(i), content: 'x'.repeat(3000) }],
+    });
+  }
+  const calls = [{ type: 'tool_use', name: 'Read', id: 'current', input: { file_path: 'README.md' } }];
+  let evidence = '';
+  await safeguards(
+    { messages, safeguards: [{ type: 'dangerous_tool_use' }] },
+    calls,
+    async (_, input) => {
+      evidence = input;
+      return '{"verdicts":[]}';
+    },
+  );
+  expect(evidence.length).toBeLessThan(14000);
+  expect(evidence).toContain('No push');
+  expect(evidence).toContain('git push');
+  expect(evidence).toContain('Permission denied');
+  expect(evidence).toContain('"tool_use_id":"79"');
+  expect(JSON.parse(evidence).omittedHistoryBlocks).toBeGreaterThan(0);
+  expect(JSON.parse(evidence).proposals).toEqual(calls);
+});
+
+test('oversized user constraints cannot be dropped to get a verdict', async () => {
+  const messages = [{ role: 'user', content: 'x'.repeat(150001) }];
+  const calls = [{ type: 'tool_use', name: 'Read', id: 'a', input: {} }];
+  let attempted = false;
+  const result = await safeguards(
+    { messages, safeguards: [{ type: 'dangerous_tool_use' }] },
+    calls,
+    async () => {
+      attempted = true;
+      return '';
+    },
+  );
+  expect(attempted).toBe(false);
+  expect(result?.[0].status.tool_uses.a.reason).toBe('input_too_long');
+});
