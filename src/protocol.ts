@@ -28,7 +28,6 @@ const wireName = (name: string) =>
 function inputPart(b: Json, model: Model, assistant = false): Json {
   if (b.type === 'text' && typeof b.text === 'string')
     return { type: assistant ? 'output_text' : 'input_text', text: b.text };
-  if (b.type === 'tool_reference') return { type: 'input_text', text: `Tool available: ${b.tool_name}` };
   if (
     b.type === 'image' &&
     b.source?.type === 'base64' &&
@@ -59,10 +58,15 @@ function inputPart(b: Json, model: Model, assistant = false): Json {
 function wireMessage(role: string, content: Json[]) {
   return { type: 'message', role, content };
 }
+function wireId(id: string) {
+  if (!id || typeof id !== 'string') throw new Problem('Missing tool call ID');
+  return Buffer.byteLength(id) <= 64 ? id : 'ccb_' + hash(id).slice(0, 60);
+}
+
 function wireCall(id: string, name: string, input: unknown, lite: boolean) {
   return {
     type: 'function_call',
-    call_id: id,
+    call_id: wireId(id),
     name,
     arguments: JSON.stringify(input),
     ...(lite ? { namespace: 'functions' } : {}),
@@ -74,11 +78,15 @@ export function replayHashes(output: Json[], lite: boolean) {
   const hashes: string[] = [];
   for (const item of output) {
     if (item.type === 'reasoning') continue; // remains on the original socket
+    if (item.type === 'function_call' && item.status && item.status !== 'completed') return [];
     if (item.type === 'function_call')
       hashes.push(
         hash(JSON.stringify(wireCall(item.call_id, item.name, JSON.parse(item.arguments), lite))),
       );
-    else if (item.type === 'message' && item.content?.every((part: Json) => part.type === 'output_text'))
+    else if (
+      item.type === 'message' &&
+      item.content?.every((part: Json) => part.type === 'output_text')
+    )
       hashes.push(
         hash(
           JSON.stringify(
@@ -94,49 +102,96 @@ export function replayHashes(output: Json[], lite: boolean) {
   return hashes;
 }
 
+function isHostedSearch(t: Json) {
+  return t.type === 'web_search_20250305' && t.name === 'web_search' && !t.input_schema;
+}
+
 export function translate(body: Json, model: Model, affinity: string) {
   const input: Json[] = [];
   const names = new Map<string, string>();
   const referenced = new Set<string>();
+  const definitions: Json[] = [...(body.tools ?? [])];
+  // Lite only accepts client tools. Use full Responses for the entire search turn,
+  // including tool definitions and replay, before submitting any request.
+  const lite = !!model.use_responses_lite && !definitions.some(isHostedSearch);
+  const declared = new Set(definitions.map((t) => t.name));
+  const choice = body.tool_choice;
+  if (choice?.type === 'tool') referenced.add(choice.name);
+  // References in history cannot create tools.
+  function reference(part: Json, assistant = false) {
+    const name = part.tool_name ?? part.name;
+    if (part.type !== 'tool_reference' || !name || typeof name !== 'string')
+      throw new Problem('Invalid tool reference');
+    referenced.add(name);
+    const text = declared.has(name) ? `Tool available: ${wireName(name)}` : `Tool unavailable: ${name}`;
+    return inputPart({ type: 'text', text }, model, assistant);
+  }
   const system = blocks(body.system).map((b) => inputPart(b, model));
   if (!Array.isArray(body.messages)) throw new Problem('Expected a Messages request');
   for (const message of body.messages) {
     const { role } = message;
-    if (role !== 'assistant' && role !== 'user') throw new Problem('Invalid message role');
+    // Claude Code can interleave environment instructions with conversation turns.
+    if (role !== 'assistant' && role !== 'user' && role !== 'system')
+      throw new Problem('Invalid message role');
     let parts: Json[] = [];
     const flush = () => {
-      if (parts.length) input.push(wireMessage(role, parts));
+      if (parts.length) input.push(wireMessage(role === 'system' ? 'developer' : role, parts));
       parts = [];
     };
     for (const b of blocks(message.content)) {
+      if (role === 'system' && b.type === 'tool_addition') {
+        if (b.tool?.type === 'tool_reference') parts.push(reference(b.tool));
+        else if (b.tool?.type === 'tool_definition') {
+          const tool = b.tool.definition;
+          if (!tool?.name || !tool.input_schema) throw new Problem('Invalid inline tool definition');
+          // Only explicit host additions can extend the registry. Top-level definitions win.
+          if (!declared.has(tool.name)) {
+            declared.add(tool.name);
+            definitions.push(tool);
+          }
+          parts.push(reference({ type: 'tool_reference', name: tool.name }));
+        } else throw new Problem('Unsupported inline tool addition');
+        continue;
+      }
+      if (role === 'system' && b.type !== 'text')
+        throw new Problem('Only text is supported in inline system messages');
       if (b.type === 'thinking' || b.type === 'redacted_thinking') continue;
-      if (b.type === 'tool_use' && role === 'assistant') {
+      if (role !== 'system' && b.type === 'tool_reference') {
+        parts.push(reference(b, role === 'assistant'));
+      } else if (
+        role !== 'system' &&
+        b.type === 'tool_search_tool_result' &&
+        Array.isArray(b.content?.tool_references)
+      ) {
+        for (const ref of b.content.tool_references) parts.push(reference(ref, role === 'assistant'));
+      } else if (b.type === 'tool_use' && role === 'assistant') {
         flush();
-        input.push(wireCall(b.id, wireName(b.name), b.input, !!model.use_responses_lite));
+        input.push(wireCall(b.id, wireName(b.name), b.input, lite));
       } else if (b.type === 'tool_result' && role === 'user') {
         flush();
         const result = blocks(b.content);
-        for (const part of result) if (part.type === 'tool_reference') referenced.add(part.tool_name);
-        const content = result.map((part) => inputPart(part, model));
+        const content = result.map((part) =>
+          part.type === 'tool_reference' ? reference(part) : inputPart(part, model),
+        );
         if (b.is_error) content.unshift({ type: 'input_text', text: 'Tool execution failed:' });
         const output = content.every((p) => p.type === 'input_text')
           ? content.map((p) => p.text).join('\n')
           : content;
-        input.push({ type: 'function_call_output', call_id: b.tool_use_id, output });
+        input.push({ type: 'function_call_output', call_id: wireId(b.tool_use_id), output });
       } else {
         parts.push(inputPart(b, model, role === 'assistant'));
       }
     }
     flush();
   }
-  const definitions: Json[] = body.tools ?? [];
   const search = definitions.some((t) => t.name === 'ToolSearch' && t.input_schema);
   const functions: Json[] = [];
   let hostedSearch = false;
   for (const t of definitions) {
     // Only translate the provider-defined search tool. Local WebSearch and MCP
     // functions remain host calls. Don't broaden a restricted search request.
-    if (t.type === 'web_search_20250305' && t.name === 'web_search' && !t.input_schema) {
+    if (choice?.type === 'none' && !t.input_schema) continue;
+    if (isHostedSearch(t)) {
       if (hostedSearch || Object.keys(t).some((k) => !['type', 'name', 'cache_control'].includes(k)))
         throw new Problem('This hosted search policy cannot be preserved on Codex.');
       if (model.supports_search_tool === false)
@@ -157,7 +212,7 @@ export function translate(body: Json, model: Model, affinity: string) {
       name,
       description: t.description ?? t.name,
       parameters: t.input_schema,
-      strict: false,
+      strict: t.strict === true,
     });
   }
   const request: Json = {
@@ -170,13 +225,12 @@ export function translate(body: Json, model: Model, affinity: string) {
     prompt_cache_key: affinity,
     include: ['reasoning.encrypted_content'],
     tools:
-      model.use_responses_lite && functions.length
+      lite && functions.length
         ? [{ type: 'namespace', name: 'functions', description: 'Claude Code tools', tools: functions }]
         : functions,
     parallel_tool_calls: !body.tool_choice?.disable_parallel_tool_use,
   };
   if (hostedSearch) request.tools.push({ type: 'web_search' });
-  const choice = body.tool_choice;
   if (choice?.type === 'tool' && hostedSearch && choice.name === 'web_search')
     request.tool_choice = { type: 'web_search' };
   else if (choice?.type === 'tool') {
@@ -194,11 +248,16 @@ export function translate(body: Json, model: Model, affinity: string) {
   const format = body.output_config?.format ?? body.output_format;
   if (format?.type === 'json_schema')
     request.text = {
-      format: { type: 'json_schema', name: 'result', schema: format.schema, strict: true },
+      format: {
+        type: 'json_schema',
+        name: 'result',
+        schema: format.schema,
+        strict: format.strict !== false,
+      },
     };
   if (body.stop_sequences?.length)
     throw new Problem('Custom stop sequences are not supported on this route');
-  return { request, names, level, hostedSearch };
+  return { request, names, level, hostedSearch, definitions, lite };
 }
 
 export function finalContent(response: Json, names: Map<string, string>, hostedSearch = false): Json[] {
@@ -229,6 +288,7 @@ export function finalContent(response: Json, names: Map<string, string>, hostedS
       const id = item.call_id;
       if (
         !name ||
+        (item.status && item.status !== 'completed') ||
         typeof id !== 'string' ||
         !id ||
         ids.has(id) ||
@@ -252,6 +312,26 @@ export function finalContent(response: Json, names: Map<string, string>, hostedS
     });
   if (!content.length) throw new Problem('Empty Codex response', 502, 'api_error');
   return content;
+}
+
+// Only the main conversation may surface partial text. Reviewers require a complete verdict.
+export function conversationOutput(answer: Json, names: Map<string, string>, hostedSearch: boolean) {
+  const limited =
+    answer.status === 'incomplete' &&
+    answer.incomplete_details?.reason === 'max_output_tokens' &&
+    !answer.error;
+  const refused = answer.output?.some(
+    (item: Json) =>
+      item.type === 'message' && item.content?.some((part: Json) => part.type === 'refusal'),
+  );
+  if (!limited && !refused) return { content: finalContent(answer, names, hostedSearch) };
+  // A call may look complete even when the surrounding batch was cut off or refused.
+  const output = answer.output.filter((item: Json) => item.type === 'message');
+  const content = finalContent(
+    { ...answer, status: limited ? 'completed' : answer.status, output },
+    names,
+  );
+  return { content, stop: refused ? 'refusal' : 'max_tokens' };
 }
 
 export function message(id: string, model: string, content: Json[], usage: Json) {
@@ -310,7 +390,8 @@ export class Events {
       .filter((b: Json) => b.type === 'text')
       .map((b: Json) => b.text)
       .join('');
-    if (!text.startsWith(this.printed)) throw new Problem('Inconsistent Codex stream', 502, 'api_error');
+    if (!text.startsWith(this.printed))
+      throw new Problem('Inconsistent Codex stream', 502, 'api_error');
     this.text(text.slice(this.printed.length));
     if (this.printed) this.send({ type: 'content_block_stop', index: this.index++ });
     for (const block of msg.content)

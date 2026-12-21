@@ -15,6 +15,7 @@ test('compiled launcher scopes args, mod, gateway and exit code to one child', a
       `
       import {join} from 'node:path';
       const [flag, folder, ...args] = process.argv.slice(2);
+      if (process.env.CLAUDE_CODE_GATEWAY_HINT_HEADERS !== '1') throw Error('Missing gateway hints');
       if (flag !== '--plugin-dir') throw Error('Missing mod');
       for (const name of ['hooks/register.ts', '.claude-plugin/plugin.json', '../state.json']) {
         if (!await Bun.file(join(folder,name)).exists()) throw Error(name);
@@ -35,6 +36,7 @@ test('compiled launcher scopes args, mod, gateway and exit code to one child', a
       PATH: dir + delimiter + process.env.PATH,
       ANTHROPIC_BASE_URL: 'http://old.invalid',
     };
+    delete env.CLAUDE_CODE_GATEWAY_HINT_HEADERS;
     const args = ['-p', 'this is one arg', '--model', 'gpt-local', '--', '--settings'];
     const proc = Bun.spawn([bin, ...args], { env, stdout: 'pipe', stderr: 'inherit' });
     const output = await new Response(proc.stdout).text();

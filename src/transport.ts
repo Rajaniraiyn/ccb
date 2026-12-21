@@ -28,19 +28,25 @@ export function upstreamError(data: Json, status = 502) {
       429,
       'plan_limit',
     );
+  if (code === 'context_length_exceeded')
+    return new Problem('Prompt is too long. Compact the conversation or select a larger model.');
   if (status === 429 || code === 'rate_limit_exceeded')
     return new Problem('Codex rate limit. Retry later.', 429, 'rate_limit_error');
   if (status === 401 || code === 'invalid_token')
     return new Problem('Codex login expired. Run codex login.', 401, 'authentication_error');
   const safe = /^[a-z_0-9.-]{1,80}$/.test(code) ? code : '';
   // Some validation errors put the field in a bracketed prefix. Never echo the message.
-  const field = err?.param ?? (typeof err?.message === 'string'
-    ? /^\[\w+\] \[([^\]]+)\]/.exec(err.message)?.[1]
-    : undefined);
-  const param = status === 400 && typeof field === 'string' &&
-    /^(?:prompt_cache_options|prompt_cache_key|tool_choice|tools|input|reasoning|text|include|parallel_tool_calls|previous_response_id|model)(?:\.(?:namespace|name|type|format|effort|context|schema))?$/.test(field)
-    ? ` on ${field}`
-    : '';
+  const field =
+    err?.param ??
+    (typeof err?.message === 'string' ? /^\[\w+\] \[([^\]]+)\]/.exec(err.message)?.[1] : undefined);
+  const param =
+    status === 400 &&
+    typeof field === 'string' &&
+    /^(?:prompt_cache_options|prompt_cache_key|tool_choice|tools|input|reasoning|text|include|parallel_tool_calls|previous_response_id|model)(?:\.(?:namespace|name|type|format|effort|context|schema))?$/.test(
+      field,
+    )
+      ? ` on ${field}`
+      : '';
   return new Problem(
     `Codex request failed (${status}${safe ? `: ${safe}` : ''}${param}).`,
     status === 400 ? 400 : 502,
@@ -55,8 +61,17 @@ class Completion {
     switch (event.type) {
       case 'error':
       case 'response.failed':
-      case 'response.incomplete':
         throw upstreamError(event, event.status);
+      case 'response.incomplete': {
+        const result = event.response;
+        if (
+          result?.status !== 'incomplete' ||
+          result.error ||
+          result.incomplete_details?.reason !== 'max_output_tokens'
+        )
+          throw upstreamError(event, event.status);
+        return result.output?.length ? result : { ...result, output: this.done };
+      }
       case 'response.output_item.done':
         this.done.push(event.item);
         break;
@@ -102,7 +117,11 @@ export async function sse(response: Response, emit: (e: Json) => void) {
   throw broken();
 }
 
-function connect(url: string, headers: Record<string, string>, signal: AbortSignal): Promise<WebSocket> {
+function connect(
+  url: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url, { headers, redirect: 'error' } as any);
     const timeout = setTimeout(fail, 6000);
@@ -134,7 +153,7 @@ export class Transport {
   constructor(
     private url = endpoint,
     private useWS = true,
-    private version = '0.179.0',
+    private version?: string,
   ) {}
   close() {
     this.shutdown.abort();
@@ -157,7 +176,7 @@ export class Transport {
     const headers: Record<string, string> = {
       ...codexHeaders(login),
       'session-id': request.prompt_cache_key,
-      version: this.version,
+      ...(this.version ? { version: this.version } : {}),
     };
     if (lite) {
       headers['x-openai-internal-codex-responses-lite'] = 'true';
@@ -271,7 +290,10 @@ export class Transport {
         };
         ws.send(JSON.stringify({ type: 'response.create', ...payload }));
       });
-      const output = state && result.id ? replayHashes(result.output ?? [], lite) : [];
+      const output =
+        state && result.id && result.status === 'completed'
+          ? replayHashes(result.output ?? [], lite)
+          : [];
       active.confirmed =
         state && output.length ? { ...state, output, responseId: result.id } : undefined;
       active.expiry = setTimeout(() => {

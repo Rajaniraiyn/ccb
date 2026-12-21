@@ -84,7 +84,7 @@ export const register: Register = (on) => {
       `Last route: ${s.route} ${s.effort ?? ''} ${s.transport ?? ''}${s.continued ? ' · continued' : ''}`.trim(),
       `Input ${s.input} · cache read ${s.cached} · cache write ${s.written} · output ${s.output}`,
       s.lifetimes ? `Last writes: 30m ${s.lifetimes['30m']} · 12h ${s.lifetimes['12h']}` : '',
-      `Auto reviews: ${s.reviews} (${s.reviewTokens} tokens) · images: ${s.images}`,
+      `Auto reviews: ${s.reviews}${s.reviewer ? ` via ${s.reviewer}` : ''} (${s.reviewTokens} tokens) · images: ${s.images}`,
       `Models: ${s.models.join(', ') || 'open Codex to populate its catalog, then restart ccb'}`,
       'Claude usage: /usage',
     ]

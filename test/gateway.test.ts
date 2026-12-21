@@ -16,7 +16,11 @@ const model = {
   context_window: 200000,
 };
 const prompt = { model: model.slug, messages: [{ role: 'user', content: 'hi' }] };
-const tool = { name: 'Artifact', description: 'Show', input_schema: { type: 'object', properties: {} } };
+const tool = {
+  name: 'Artifact',
+  description: 'Show',
+  input_schema: { type: 'object', properties: {} },
+};
 const call = {
   type: 'function_call',
   call_id: 'call_1',
@@ -43,7 +47,7 @@ function completed(output: Json[]) {
 function frame(e: Json) {
   return `event: ${e.type}\r\ndata: ${JSON.stringify(e)}\r\n\r\n`;
 }
-async function fixture(ws = false) {
+async function fixture(ws = false, extra: Json[] = []) {
   const dir = mkdtempSync(join(tmpdir(), 'ccb-fixture-'));
   writeFileSync(
     join(dir, 'auth.json'),
@@ -54,7 +58,7 @@ async function fixture(ws = false) {
   );
   writeFileSync(
     join(dir, 'models_cache.json'),
-    JSON.stringify({ models: [model, { slug: 'gpt-hidden', visibility: 'hide' }] }),
+    JSON.stringify({ models: [model, ...extra, { slug: 'gpt-hidden', visibility: 'hide' }] }),
   );
   const seen: { path: string; headers: Headers; body: Json }[] = [];
   const frames: Json[] = [completed([message])];
@@ -96,13 +100,14 @@ async function fixture(ws = false) {
     origin,
     origin + '/images/generations',
   );
-  const post = (data: Json) =>
+  const post = (data: Json, headers: Record<string, string> = {}) =>
     fetch(gw.url + '/v1/messages', {
       method: 'POST',
       headers: {
         authorization: 'Bearer fake-claude',
         'anthropic-beta': 'original',
         'x-claude-code-session-id': 'fixture-session',
+        ...headers,
       },
       body: JSON.stringify(data),
     });
@@ -330,7 +335,9 @@ test('deferred Chrome tools, long names, and screenshots round trip without exec
         {
           type: 'tool_result',
           tool_use_id: 'image',
-          content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'abc' } }],
+          content: [
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'abc' } },
+          ],
         },
       ],
     },
@@ -406,7 +413,11 @@ test('model listing and live request agree on the supported medium default', asy
   try {
     const entry = await (await fetch(f.url + '/v1/models/gpt-test')).json();
     expect(entry.default_reasoning_level).toBe('medium');
-    expect(entry.supported_reasoning_levels.map((l: Json) => l.effort)).toEqual(['low', 'medium', 'high']);
+    expect(entry.supported_reasoning_levels.map((l: Json) => l.effort)).toEqual([
+      'low',
+      'medium',
+      'high',
+    ]);
     expect((await f.post(prompt)).ok).toBe(true);
     expect(f.seen[0].body.reasoning.effort).toBe('medium');
   } finally {
@@ -452,5 +463,213 @@ test('400 errors identify known parameters without echoing upstream details', ()
   const message = '[ObjectParam] [tool_choice.namespace] [unknown_parameter] private';
   expect(upstreamError({ error: { message } }, 400).message).toContain('tool_choice.namespace');
   expect(upstreamError({ error: { message } }, 400).message).not.toContain('private');
-  expect(upstreamError({ error: { ...error, param: 'private' } }, 400).message).not.toContain('private');
+  expect(upstreamError({ error: { ...error, param: 'private' } }, 400).message).not.toContain(
+    'private',
+  );
 });
+
+test('inline environment instructions stay in order as Codex developer messages', () => {
+  const environment = { type: 'text', text: '# Environment', cache_control: { type: 'ephemeral' } };
+  const messages = [
+    ...prompt.messages,
+    { role: 'system', content: [environment] },
+    { role: 'assistant', content: 'ok' },
+  ];
+  const { request } = translate({ system: 'Base instructions', messages }, model, 'k');
+  expect(request.instructions).toBe('Base instructions');
+  expect(request.input.map((item: Json) => item.role)).toEqual(['user', 'developer', 'assistant']);
+  expect(request.input[1].content).toEqual([{ type: 'input_text', text: '# Environment' }]);
+  const invalid = [{ role: 'system', content: [{ type: 'tool_reference', tool_name: 'Bash' }] }];
+  expect(() => translate({ messages: invalid }, model, 'k')).toThrow('Only text');
+  expect(() => translate({ messages: [{ role: 'unknown', content: 'hi' }] }, model, 'k')).toThrow(
+    'Invalid message role',
+  );
+});
+
+test('deferred references resolve only to current tools, including a forced choice', () => {
+  const tools = [
+    { ...tool, name: 'ToolSearch' },
+    { ...tool, defer_loading: true },
+  ];
+  const ref = { type: 'tool_reference', name: tool.name };
+  const result = { type: 'tool_search_tool_result', content: { tool_references: [ref] } };
+  const addition = { type: 'tool_addition', tool: ref };
+  const def = { type: 'tool_addition', tool: { type: 'tool_definition', definition: tool } };
+  for (const block of [ref, result, addition, def]) {
+    const role = block.type === 'tool_addition' ? 'system' : 'user';
+    const messages = [{ role, content: [block] }];
+    const { names } = translate({ messages, tools }, model, 'k');
+    expect(names.get(tool.name)).toBe(tool.name);
+  }
+  const missing = { ...ref, name: 'Removed' };
+  const messages = [{ role: 'user', content: [missing] }];
+  expect([...translate({ messages, tools }, model, 'k').names.values()]).toEqual(['ToolSearch']);
+  const forced = { ...prompt, tools, tool_choice: { type: 'tool', name: tool.name } };
+  expect(translate(forced, model, 'k').request.tool_choice.name).toBe(tool.name);
+});
+
+test('long call IDs stay paired across replay and parallel results', () => {
+  const ids = ['x'.repeat(64) + '1', 'x'.repeat(64) + '2', 'short'];
+  const messages = [
+    { role: 'assistant', content: ids.map((id) => ({ type: 'tool_use', id, name: 'T', input: {} })) },
+    {
+      role: 'user',
+      content: ids.map((tool_use_id) => ({ type: 'tool_result', tool_use_id, content: 'ok' })),
+    },
+  ];
+  const sent = translate({ messages }, model, 'k').request.input.map((i: Json) => i.call_id);
+  expect(sent.slice(0, 3)).toEqual(sent.slice(3));
+  expect(new Set(sent).size).toBe(3);
+  expect(sent[2]).toBe('short');
+  expect(sent.every((id: string) => id.length <= 64)).toBe(true);
+});
+
+test('compaction is isolated and tools cannot be released even if the upstream ignores none', async () => {
+  const f = await fixture(true);
+  try {
+    const body = { ...prompt, tools: [tool] };
+    await f.post(body);
+    for (const kind of ['manual', 'auto', 'reactive']) {
+      await f.post(body, { 'x-claude-code-compaction': kind });
+      const sent = f.seen.at(-1)!.body;
+      expect(sent.tool_choice).toBe('none');
+      expect(sent.prompt_cache_key).not.toBe(f.seen[0].body.prompt_cache_key);
+      expect(sent.tools).toEqual(f.seen[0].body.tools);
+    }
+    f.frames[0] = completed([call]);
+    expect((await f.post(body, { 'x-claude-code-request-class': 'compaction' })).status).toBe(502);
+    expect((await f.post(body)).status).toBe(200);
+  } finally {
+    await f.close();
+  }
+});
+
+for (const ws of [false, true]) {
+  test(`truncated and refused replies never release calls over ${ws ? 'WS' : 'HTTP'}`, async () => {
+    const f = await fixture(ws);
+    try {
+      const body = { ...prompt, tools: [tool] };
+      const partial = {
+        type: 'response.incomplete',
+        response: {
+          ...completed([message, call]).response,
+          status: 'incomplete',
+          incomplete_details: { reason: 'max_output_tokens' },
+        },
+      };
+      f.frames[0] = partial;
+      const limited = await (await f.post(body)).json();
+      expect(limited.stop_reason).toBe('max_tokens');
+      expect(limited.content).toEqual([{ type: 'text', text: 'ok' }]);
+      const stream = await (await f.post({ ...body, stream: true })).text();
+      expect(stream).toContain('"stop_reason":"max_tokens"');
+      expect(stream).not.toContain('tool_use');
+      f.frames[0] = completed([{ ...message, content: [{ type: 'refusal', refusal: 'No' }] }, call]);
+      const refused = await (await f.post(body)).json();
+      expect(refused.stop_reason).toBe('refusal');
+      expect(refused.content).toEqual([{ type: 'text', text: 'No' }]);
+      partial.response.output = [call];
+      f.frames[0] = partial;
+      expect((await f.post(body)).status).toBe(502);
+      partial.response.incomplete_details.reason = 'unknown';
+      expect((await f.post(body)).status).toBe(502);
+    } finally {
+      await f.close();
+    }
+  });
+}
+
+test('tool and output schema strictness honor explicit settings and independent defaults', () => {
+  for (const strict of [undefined, false, true]) {
+    const output_format = { type: 'json_schema', schema: tool.input_schema, strict };
+    const body = { ...prompt, tools: [{ ...tool, strict }], output_format };
+    const { request } = translate(body, model, 'k');
+    expect(request.tools[0].tools[0].strict).toBe(strict ?? false);
+    expect(request.text.format.strict).toBe(strict ?? true);
+  }
+});
+
+test('incomplete calls are rejected even inside an apparently completed response', () => {
+  const response = completed([{ ...call, status: 'incomplete' }]).response;
+  expect(() => finalContent(response, new Map([[tool.name, tool.name]]))).toThrow('tool call');
+  expect(upstreamError({ error: { code: 'context_length_exceeded' } }).message).toContain('Compact');
+});
+
+test('hosted search uses full Responses for the whole turn, local search stays on Lite', async () => {
+  const f = await fixture();
+  try {
+    const hosted = { type: 'web_search_20250305', name: 'web_search' };
+    const local = { ...tool, name: 'WebSearch' };
+    const messages = [
+      ...prompt.messages,
+      { role: 'assistant', content: [{ type: 'tool_use', name: local.name, id: 'call_a', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_a', content: 'done' }] },
+    ];
+    await f.post({ ...prompt, messages, tools: [local, hosted] });
+    await f.post({ ...prompt, messages, tools: [local] });
+    expect(f.seen).toHaveLength(2);
+    const [full, lite] = f.seen;
+    const header = 'x-openai-internal-codex-responses-lite';
+    expect(full.headers.has(header)).toBe(false);
+    expect(full.body.tools.map((t: Json) => t.type)).toEqual(['function', 'web_search']);
+    expect(full.body.input[1]).not.toHaveProperty('namespace');
+    expect(lite.headers.get(header)).toBe('true');
+    expect(lite.body.input[1].namespace).toBe('functions');
+  } finally {
+    await f.close();
+  }
+});
+
+test('only explicit system additions extend the request registry, never overriding host tools', () => {
+  const addition = { type: 'tool_addition', tool: { type: 'tool_definition', definition: tool } };
+  const messages = [...prompt.messages, { role: 'system', content: [addition] }];
+  const body = { messages, tools: [] };
+  const translated = translate(body, model, 'k');
+  expect(translated.names.get(tool.name)).toBe(tool.name);
+  expect(translated.definitions).toEqual([tool]);
+  expect(body.tools).toEqual([]);
+  const current = { ...tool, description: 'Current definition' };
+  expect(translate({ messages, tools: [current] }, model, 'k').definitions).toEqual([current]);
+  for (const role of ['user', 'assistant']) {
+    expect(() => translate({ messages: [{ role, content: [addition] }] }, model, 'k')).toThrow();
+  }
+});
+
+for (const eligible of [true, false]) {
+  test(`Auto Mode isolates reviewer traffic and honors catalog eligibility (${eligible})`, async () => {
+    const reviewer = {
+      ...model,
+      visibility: 'hide',
+      slug: 'codex-auto-review',
+      supported_in_api: eligible,
+      use_responses_lite: false,
+    };
+    const reserve = { ...model, slug: 'gpt-reserve', supported_in_api: true };
+    const f = await fixture(false, [reviewer, reserve]);
+    try {
+      for (const entry of [reviewer, reserve]) {
+        expect((await f.post({ ...prompt, model: entry.slug })).status).toBe(400);
+        expect((await fetch(f.url + '/v1/models/' + entry.slug)).status).toBe(404);
+      }
+      f.frames[0] = completed([call]);
+      const response = await (
+        await f.post({
+          ...prompt,
+          tools: [tool],
+          safeguards: [{ type: 'dangerous_tool_use' }],
+        })
+      ).json();
+      expect(f.seen).toHaveLength(2);
+      const [main, review] = f.seen;
+      expect(main.body.model).toBe(model.slug);
+      expect(review.body.model).toBe(eligible ? reviewer.slug : model.slug);
+      expect(review.body.tools).toEqual([]);
+      expect(review.body.reasoning.effort).toBe('low');
+      expect(review.body.prompt_cache_key).not.toBe(main.body.prompt_cache_key);
+      expect(review.headers.has('x-openai-internal-codex-responses-lite')).toBe(!eligible);
+      expect(response.safeguard_results[0].status.tool_uses.call_1.type).toBe('unavailable');
+    } finally {
+      await f.close();
+    }
+  });
+}

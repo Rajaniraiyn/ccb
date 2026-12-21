@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { launchGateway } from './gateway';
 import { codexHome } from './account';
-import { Transport } from './transport';
 import manifest from '../mod/.claude-plugin/plugin.json' with { type: 'text' };
 import hooks from '../mod/hooks/hooks.json' with { type: 'text' };
 import register from '../mod/hooks/register.ts' with { type: 'text' };
@@ -21,16 +20,20 @@ async function main(args: string[]) {
     writeFileSync(join(mod, '.claude-plugin/plugin.json'), manifest);
     writeFileSync(join(mod, 'hooks/hooks.json'), hooks);
     const env = { ...process.env };
-    gateway = await launchGateway(codexHome(), dir, new Transport());
+    gateway = await launchGateway(codexHome(), dir);
     const bundle = register
       .replace("'__CCB_IMAGE_URL__'", () => JSON.stringify(gateway!.imageUrl))
       .replace("'__CCB_STATE_FILE__'", () => JSON.stringify(join(dir, 'state.json')));
     writeFileSync(join(mod, 'hooks/register.ts'), bundle, { mode: 0o600 });
     env.ANTHROPIC_BASE_URL = gateway.url;
+    // Let Claude identify compaction and agent traffic without parsing its prompts.
+    env.CLAUDE_CODE_GATEWAY_HINT_HEADERS ??= '1';
     const options = gateway.catalog.map((m) => ({
       model: m.slug,
       label: m.display_name,
-      description: defaultEffort(m) ? 'Codex · ChatGPT plan · medium by default' : 'Codex · ChatGPT plan',
+      description: defaultEffort(m)
+        ? 'Codex · ChatGPT plan · medium by default'
+        : 'Codex · ChatGPT plan',
     }));
     const flags = ['--plugin-dir', mod];
     if (options.length && !args.some((a) => a === '--settings' || a.startsWith('--settings='))) {

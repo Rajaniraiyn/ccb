@@ -3,7 +3,16 @@ import { mapUsage } from './cache';
 import { join } from 'node:path';
 import { writeFileSync, renameSync } from 'node:fs';
 import { accountReader, models } from './account';
-import { Events, finalContent, hash, message, Problem, translate, type Json } from './protocol';
+import {
+  conversationOutput,
+  Events,
+  finalContent,
+  hash,
+  message,
+  Problem,
+  translate,
+  type Json,
+} from './protocol';
 import { Transport } from './transport';
 import { safeguards, reviewFormat } from './review';
 import { generateImage } from './images';
@@ -46,11 +55,12 @@ function pass(req: Request, path: string, origin: string, body?: ArrayBuffer) {
 export async function launchGateway(
   home: string,
   dir: string,
-  transport: Transport,
+  injectedTransport?: Transport,
   native = 'https://api.anthropic.com',
   imageEndpoint?: string,
 ) {
-  const catalog = await models(home);
+  const { catalog, reviewer, clientVersion } = await models(home);
+  const transport = injectedTransport ?? new Transport(undefined, true, clientVersion);
   const login = accountReader(home);
   const secret = '/' + crypto.randomUUID();
   const imagePath = '/image/' + crypto.randomUUID();
@@ -120,7 +130,13 @@ export async function launchGateway(
           if (generating) throw new Problem('An image request is already running.', 409);
           generating = true;
           try {
-            const result = await generateImage(home, login, await req.json(), req.signal, imageEndpoint);
+            const result = await generateImage(
+              home,
+              login,
+              await req.json(),
+              req.signal,
+              imageEndpoint,
+            );
             status.images++;
             publish();
             return Response.json(result);
@@ -181,49 +197,68 @@ export async function launchGateway(
         if (path.endsWith('count_tokens')) return new Response(null, { status: 404 });
         assertActive();
         const auth = await login();
+        const requestClass = req.headers.get('x-claude-code-request-class');
+        const compact =
+          requestClass === 'compaction' ||
+          ['auto', 'manual', 'reactive'].includes(req.headers.get('x-claude-code-compaction') ?? '');
         const key = hash(
           JSON.stringify([
             auth.account,
             req.headers.get('x-claude-code-session-id') ?? secret,
             req.headers.get('x-claude-code-agent-id'),
-            req.headers.get('x-claude-code-request-class'),
+            compact ? 'compaction' : requestClass,
             model.slug,
           ]),
         ).slice(0, 32);
-        const { request, names, level, hostedSearch } = translate(body, model, key);
+        // Summary requests can carry the full tool list for prefix reuse.
+        const translated = compact ? { ...body, tool_choice: { type: 'none' } } : body;
+        const { request, names, level, hostedSearch, definitions, lite } = translate(
+          translated,
+          model,
+          key,
+        );
+        if (request.tool_choice === 'none') names.clear();
         const id = 'msg_' + crypto.randomUUID().replaceAll('-', '');
         const abort = new AbortController();
         const signal = AbortSignal.any([req.signal, abort.signal]);
         const classify = async (instructions: string, evidence: string) => {
+          const reviewModel = reviewer ?? model;
+          status.reviewer = reviewModel.slug;
           status.reviews++;
 
           const checked = await dispatch(
             auth,
             {
-              model: model.slug,
+              model: reviewModel.slug,
               stream: true,
               store: false,
               tools: [],
               instructions,
               input: [{ role: 'user', content: evidence }],
               text: { format: reviewFormat },
-              ...(model.supported_reasoning_levels?.some((l) => l.effort === 'low')
+              ...(reviewModel.supported_reasoning_levels?.some((l) => l.effort === 'low')
                 ? { reasoning: { effort: 'low' } }
                 : {}),
               prompt_cache_key: hash(key + ':review').slice(0, 32),
             },
-            !!model.use_responses_lite,
+            !!reviewModel.use_responses_lite,
             AbortSignal.any([signal, AbortSignal.timeout(30000)]),
             () => {},
             false,
           );
           account(checked, true);
+          if (
+            checked.output?.some((item: Json) =>
+              item.content?.some((part: Json) => part.type === 'refusal'),
+            )
+          )
+            throw new Problem('Review declined', 502, 'api_error');
           return finalContent(checked, new Map())
             .map((b) => b.text)
             .join('');
         };
         const run = async (events?: Events) => {
-          const answer = await dispatch(auth, request, !!model.use_responses_lite, signal, (event) => {
+          const answer = await dispatch(auth, request, lite, signal, (event) => {
             if (event.type === 'response.output_text.delta' || event.type === 'response.refusal.delta')
               events?.text(event.delta);
             if (event.type === 'ccb.transport') {
@@ -239,11 +274,20 @@ export async function launchGateway(
               if (secondary != null && Number.isFinite(+secondary)) status.secondary = +secondary;
             }
           });
-          const content = finalContent(answer, names, hostedSearch);
+          const { content, stop } = conversationOutput(
+            answer,
+            names,
+            hostedSearch && request.tool_choice !== 'none',
+          );
           const usage = account(answer);
           assertActive();
           const response: Json = message(id, body.model, content, usage);
-          response.safeguard_results = await safeguards(body, content, classify);
+          if (stop) response.stop_reason = stop;
+          response.safeguard_results = await safeguards(
+            { ...body, tools: definitions },
+            content,
+            classify,
+          );
           publish();
           assertActive();
           signal.throwIfAborted();

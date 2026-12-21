@@ -21,10 +21,17 @@ export function codexHome() {
   }
   return join(homedir(), '.codex');
 }
-export async function models(home: string): Promise<Model[]> {
+export async function models(
+  home: string,
+): Promise<{ catalog: Model[]; reviewer?: Model; clientVersion?: string }> {
   try {
     const data = await Bun.file(join(home, 'models_cache.json')).json();
-    return data.models
+    // Only this purpose-specific entry is eligible outside the chat picker.
+    const reviewer = data.models.find(
+      (m: Model & { supported_in_api?: boolean }) =>
+        m.slug === 'codex-auto-review' && m.supported_in_api === true,
+    );
+    const catalog = data.models
       .filter(
         (m: any) =>
           m.visibility === 'list' &&
@@ -51,8 +58,10 @@ export async function models(home: string): Promise<Model[]> {
           supports_search_tool,
         }),
       );
+    const clientVersion = /^\d+\.\d+\.\d+$/.test(data.client_version) ? data.client_version : undefined;
+    return { catalog, reviewer, clientVersion };
   } catch {
-    return [];
+    return { catalog: [] };
   }
 }
 
