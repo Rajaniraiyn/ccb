@@ -1,0 +1,13 @@
+{
+  "name": "ccb",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "packageManager": "bun@1.5.0",
+  "scripts": {
+    "dev": "bun src/cli.ts",
+    "build": "bun compile --aot --trim --no-compile-function-source ./src/cli.ts --outfile ./dist/ccb",
+    "test": "bun test",
+    "smoke": "bun test test/launcher.test.ts"
+  }
+}

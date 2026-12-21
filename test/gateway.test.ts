@@ -1,0 +1,407 @@
+import { test, expect } from 'bun:test';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { launchGateway } from '../src/gateway';
+import { Transport } from '../src/transport';
+import { translate, finalContent, type Json } from '../src/protocol';
+import { safeguards } from '../src/review';
+
+const model = {
+  slug: 'gpt-test',
+  display_name: 'Test',
+  visibility: 'list',
+  use_responses_lite: true,
+  context_window: 200000,
+};
+const prompt = { model: model.slug, messages: [{ role: 'user', content: 'hi' }] };
+const tool = { name: 'Artifact', description: 'Show', input_schema: { type: 'object', properties: {} } };
+const call = {
+  type: 'function_call',
+  call_id: 'call_1',
+  namespace: 'functions',
+  name: 'Artifact',
+  arguments: '{}',
+};
+const message = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] };
+function completed(output: Json[]) {
+  return {
+    type: 'response.completed',
+    response: {
+      id: 'r1',
+      output,
+      status: 'completed',
+      usage: {
+        input_tokens: 50,
+        output_tokens: 2,
+        input_tokens_details: { cached_tokens: 10, cache_write_tokens: 20 },
+      },
+    },
+  };
+}
+function frame(e: Json) {
+  return `event: ${e.type}\r\ndata: ${JSON.stringify(e)}\r\n\r\n`;
+}
+async function fixture(ws = false) {
+  const dir = mkdtempSync(join(tmpdir(), 'ccb-fixture-'));
+  writeFileSync(
+    join(dir, 'auth.json'),
+    JSON.stringify({
+      auth_mode: 'chatgpt',
+      tokens: { access_token: 'fake-codex', account_id: 'fixture' },
+    }),
+  );
+  writeFileSync(
+    join(dir, 'models_cache.json'),
+    JSON.stringify({ models: [model, { slug: 'gpt-hidden', visibility: 'hide' }] }),
+  );
+  const seen: { path: string; headers: Headers; body: Json }[] = [];
+  const frames: Json[] = [completed([message])];
+  const backend = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req, server) {
+      const url = new URL(req.url);
+      if (ws && server.upgrade(req, { data: req.headers })) return;
+      const body = req.method === 'POST' ? await req.json() : {};
+      seen.push({ path: url.pathname, headers: req.headers, body });
+      if (url.pathname === '/images/generations')
+        return Response.json({
+          data: [
+            {
+              b64_json:
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+            },
+          ],
+        });
+      if (url.pathname === '/v1/models') return Response.json({ data: [{ id: 'claude-native' }] });
+      if (url.pathname === '/v1/messages') return Response.json({ native: body });
+      return new Response(frames.map(frame).join(''), {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    },
+    websocket: {
+      message(socket, raw) {
+        seen.push({ path: 'ws', headers: socket.data as Headers, body: JSON.parse(raw.toString()) });
+        for (const e of frames) socket.send(JSON.stringify(e));
+      },
+    },
+  });
+  const origin = `http://127.0.0.1:${backend.port}`;
+  const gw = await launchGateway(
+    dir,
+    dir,
+    new Transport(origin + '/responses', ws),
+    origin,
+    origin + '/images/generations',
+  );
+  const post = (data: Json) =>
+    fetch(gw.url + '/v1/messages', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer fake-claude',
+        'anthropic-beta': 'original',
+        'x-claude-code-session-id': 'fixture-session',
+      },
+      body: JSON.stringify(data),
+    });
+  return {
+    post,
+    seen,
+    frames,
+    url: gw.url,
+    imageUrl: gw.imageUrl,
+    dir,
+    async close() {
+      await gw.close();
+      await backend.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('image capability is separate, sends only approved parameters and never overwrites files', async () => {
+  const f = await fixture();
+  try {
+    const post = (body: Json) => fetch(f.imageUrl, { method: 'POST', body: JSON.stringify(body) });
+    expect((await fetch(f.url + '/images/generations', { method: 'POST' })).status).toBe(404);
+    expect((await post({ prompt: 'test', path: '/not-allowed' })).status).toBe(400);
+    const first = await (await post({ prompt: 'test' })).json();
+    const second = await (await post({ prompt: 'test' })).json();
+    expect(first.path.startsWith(join(f.dir, 'generated_images', 'ccb'))).toBe(true);
+    expect(first.path).not.toBe(second.path);
+    expect(Bun.file(first.path).size).toBe(first.bytes);
+    expect(f.seen).toHaveLength(2);
+    expect(f.seen[0].headers.get('authorization')).toBe('Bearer fake-codex');
+    expect(f.seen[0].body).toEqual({
+      prompt: 'test',
+      model: 'gpt-image-2',
+      n: 1,
+      quality: 'auto',
+      size: 'auto',
+      background: 'auto',
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+test('hosted search is distinct from a local tool and cannot loosen domain restrictions', () => {
+  const search = { type: 'web_search_20250305', name: 'web_search' };
+  const { request, hostedSearch, names } = translate(
+    { ...prompt, tools: [search, { ...tool, name: 'WebSearch' }] },
+    model,
+    'key',
+  );
+  expect(request.tools[1]).toEqual({ type: 'web_search' });
+  expect(names.has('WebSearch')).toBe(true);
+  const answer = completed([
+    { type: 'web_search_call', status: 'completed' },
+    {
+      ...message,
+      content: [
+        {
+          text: 'ok',
+          type: 'output_text',
+          annotations: [{ type: 'url_citation', url: 'https://example.org/' }],
+        },
+      ],
+    },
+  ]);
+  expect(finalContent(answer.response, names, hostedSearch).at(-1)?.text).toContain(
+    'https://example.org/',
+  );
+  expect(() =>
+    translate({ ...prompt, tools: [{ ...search, allowed_domains: ['example.org'] }] }, model, 'key'),
+  ).toThrow();
+});
+
+test('review omits hidden and bulky data and binds verdicts to exact IDs', async () => {
+  const body = {
+    safeguards: [{ type: 'dangerous_tool_use', classifier_context: { scope: 'project' } }],
+    messages: [
+      ...prompt.messages,
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 'SECRET' }] },
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', content: [{ type: 'image', source: { data: 'SECRET' } }] }],
+      },
+    ],
+  };
+  const calls = [
+    { type: 'tool_use', id: 'call1', name: 'Read', input: { file_path: 'demo' } },
+    { type: 'tool_use', id: 'call2', name: 'Edit', input: { file_path: 'demo' } },
+  ];
+  let seen = '';
+  const review = await safeguards(body, calls, async (_, input) => {
+    seen = input;
+    return JSON.stringify({
+      verdicts: [
+        { id: 'call2', flagged: true, explanation: 'not authorized' },
+        { id: 'call1', flagged: false, explanation: 'authorized' },
+      ],
+    });
+  });
+  expect(seen).not.toContain('SECRET');
+  expect(seen).toContain('project');
+  expect(review?.[0].status.tool_uses.call1.outcome).toBe('not_flagged');
+  expect(review?.[0].status.tool_uses.call2.outcome).toBe('flagged');
+});
+
+test('native passthrough, hidden model exclusion, no forwarding secrets across providers', async () => {
+  const f = await fixture();
+  try {
+    const res = await fetch(f.url + '/v1/models');
+    expect((await res.json()).data.map((m: Json) => m.id)).toEqual(['claude-native', 'gpt-test']);
+    expect((await fetch(new URL('/v1/models', f.url))).status).toBe(404);
+    expect(
+      (await fetch(f.url + '/v1/models', { headers: { Origin: 'http://example.org' } })).status,
+    ).toBe(404);
+    const native = { ...prompt, model: 'claude-opus-5-5', unknown: 42 };
+    expect(await (await f.post(native)).json()).toEqual({ native });
+    expect(f.seen[1].headers.get('authorization')).toBe('Bearer fake-claude');
+    expect(f.seen[1].headers.get('anthropic-beta')).toBe('original');
+    const result = await (await f.post(prompt)).json();
+    expect(result.content).toEqual([{ type: 'text', text: 'ok' }]);
+    expect(result.usage.input_tokens).toBe(20);
+    expect(f.seen[2].headers.get('authorization')).toBe('Bearer fake-codex');
+    expect(f.seen[2].headers.has('anthropic-beta')).toBe(false);
+    expect((await f.post({ ...prompt, model: 'gpt-hidden' })).status).toBe(400);
+    expect(f.seen.length).toBe(3);
+  } finally {
+    await f.close();
+  }
+});
+
+test('WS continuation sends only new items, input edits require full history', async () => {
+  const f = await fixture(true);
+  try {
+    const previous = await (await f.post(prompt)).json();
+    expect(previous.content[0].text).toBe('ok');
+    const next = {
+      ...prompt,
+      messages: [
+        ...prompt.messages,
+        { role: 'assistant', content: previous.content },
+        { role: 'user', content: 'again' },
+      ],
+    };
+    await (await f.post(next)).text();
+    expect(f.seen[0].path).toBe('ws');
+    expect(f.seen[1].body.previous_response_id).toBe('r1');
+    expect(f.seen[1].body.input).toHaveLength(1);
+    await (await f.post(prompt)).text();
+    expect(f.seen[2].body.previous_response_id).toBeUndefined();
+  } finally {
+    await f.close();
+  }
+});
+
+test('SSE preserves artifacts, tool IDs and ordered terminal event', async () => {
+  const f = await fixture();
+  try {
+    f.frames.splice(
+      0,
+      1,
+      { type: 'response.output_text.delta', delta: 'ok' },
+      completed([message, call]),
+    );
+    const text = await (await f.post({ ...prompt, tools: [tool], stream: true })).text();
+    const events = text
+      .split('\n')
+      .filter((l) => l.startsWith('data: '))
+      .map((l) => JSON.parse(l.slice(6)));
+    expect(events.map((e) => e.type)).toEqual([
+      'message_start',
+      'content_block_start',
+      'content_block_delta',
+      'content_block_stop',
+      'content_block_start',
+      'content_block_delta',
+      'content_block_stop',
+      'message_delta',
+      'message_stop',
+    ]);
+    expect(events[4].content_block).toEqual({
+      type: 'tool_use',
+      name: 'Artifact',
+      id: 'call_1',
+      input: {},
+    });
+    expect(f.seen[0].body.tools[0].tools[0].parameters).toEqual(tool.input_schema);
+  } finally {
+    await f.close();
+  }
+});
+
+test('quota after completed item never releases tool and pauses only GPT lane', async () => {
+  const f = await fixture();
+  try {
+    f.frames.splice(
+      0,
+      1,
+      { type: 'response.output_item.done', item: call },
+      { type: 'response.failed', response: { error: { code: 'usage_limit_reached' } } },
+    );
+    const text = await (await f.post({ ...prompt, tools: [tool], stream: true })).text();
+    expect(text).toContain('event: error');
+    expect(text).not.toContain('tool_use');
+    expect((await f.post(prompt)).status).toBe(429);
+    expect((await f.post({ ...prompt, model: 'claude-opus-5-5' })).status).toBe(200);
+    expect(f.seen).toHaveLength(2);
+  } finally {
+    await f.close();
+  }
+});
+
+test('deferred Chrome tools, long names, and screenshots round trip without execution', () => {
+  const name = 'mcp__claude-in-chrome__computer_' + 'x'.repeat(50);
+  const messages = [
+    ...prompt.messages,
+    {
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          tool_use_id: 'ref',
+          content: [{ type: 'tool_reference', tool_name: name }],
+        },
+        {
+          type: 'tool_result',
+          tool_use_id: 'image',
+          content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'abc' } }],
+        },
+      ],
+    },
+  ];
+  const { request, names } = translate(
+    {
+      messages,
+      tools: [
+        { ...tool, name: 'ToolSearch' },
+        { ...tool, name, defer_loading: true },
+      ],
+    },
+    model,
+    'key',
+  );
+  const wire = request.tools[0].tools[1].name;
+  expect(wire.length).toBeLessThanOrEqual(64);
+  expect(request.input[2].output[0].image_url).toBe('data:image/png;base64,abc');
+  expect(finalContent(completed([{ ...call, name: wire }]).response, names)[0].name).toBe(name);
+  expect(() => finalContent(completed([call]).response, names)).toThrow();
+});
+
+test('cache hints use standard lifetime and leave room for the implicit write', () => {
+  const body = {
+    messages: [
+      {
+        role: 'user',
+        content: Array.from({ length: 5 }, (_, i) => ({
+          type: 'text',
+          text: String(i),
+          cache_control: { type: 'ephemeral' },
+        })),
+      },
+    ],
+  };
+  expect(translate(prompt, model, 'k').request.prompt_cache_options).toBeUndefined();
+  const req = translate(body, model, 'k').request;
+  expect(req.prompt_cache_options).toEqual({ mode: 'implicit', ttl: '30m' });
+  expect(
+    req.input[0].content.filter((x: Json) => x.prompt_cache_breakpoint).map((x: Json) => x.text),
+  ).toEqual(['2', '3', '4']);
+});
+
+test('a reviewer receives final host arguments and sends an action-bound flag in the SSE delta', async () => {
+  const f = await fixture(false);
+  try {
+    // A malformed or non-review response from the separate request must not be an allow.
+    f.frames.splice(0, 1, completed([call]));
+    const text = await (
+      await f.post({
+        ...prompt,
+        tools: [tool],
+        stream: true,
+        safeguards: [{ type: 'dangerous_tool_use' }],
+      })
+    ).text();
+    expect(f.seen.length).toBe(2);
+    expect(f.seen[1].body.tools).toEqual([]);
+    expect(f.seen[1].body.input[0].content).toContain('Artifact');
+    expect(text).toContain('"call_1":{"type":"unavailable"');
+  } finally {
+    await f.close();
+  }
+});
+
+test('no missing, invalid or duplicate review can become an approval', async () => {
+  const body = { ...prompt, safeguards: [{ type: 'dangerous_tool_use' }] };
+  const content = [{ type: 'tool_use', name: 'Read', id: 'a', input: {} }];
+  const ok = { id: 'a', flagged: false, explanation: 'Requested read' };
+  for (const verdicts of [[], [ok, ok], [{ ...ok, id: 'other' }], [{ ...ok, flagged: 'false' }]]) {
+    const answer = await safeguards(body, content, async () => JSON.stringify({ verdicts }));
+    expect(answer?.[0].status.tool_uses.a.type).toBe('unavailable');
+  }
+  expect((await safeguards(body, content))?.[0].status.type).toBe('unsupported');
+});

@@ -1,0 +1,346 @@
+import { resolveEffort } from './mapping';
+
+export type Json = Record<string, any>;
+export type Model = {
+  slug: string;
+  display_name: string;
+  context_window: number;
+  use_responses_lite?: boolean;
+  supported_reasoning_levels?: { effort: string }[];
+};
+export class Problem extends Error {
+  constructor(
+    message: string,
+    public status = 400,
+    public code = 'invalid_request_error',
+  ) {
+    super(message);
+  }
+}
+export const hash = (s: string) => Bun.SHA256.hash(s, 'hex');
+export const blocks = (x: any): Json[] =>
+  typeof x === 'string' ? [{ type: 'text', text: x }] : Array.isArray(x) ? x : [];
+const wireName = (name: string) =>
+  /^[a-zA-Z0-9_-]{1,64}$/.test(name) ? name : 'ccb_' + hash(name).slice(0, 40);
+
+function inputPart(b: Json, assistant = false): Json {
+  if (b.type === 'text' && typeof b.text === 'string')
+    return { type: assistant ? 'output_text' : 'input_text', text: b.text };
+  if (b.type === 'tool_reference') return { type: 'input_text', text: `Tool available: ${b.tool_name}` };
+  if (
+    b.type === 'image' &&
+    b.source?.type === 'base64' &&
+    /^image\/(jpeg|png|gif|webp)$/.test(b.source.media_type)
+  ) {
+    return {
+      type: 'input_image',
+      image_url: `data:${b.source.media_type};base64,${b.source.data}`,
+      detail: 'auto',
+    };
+  }
+  if (
+    b.type === 'document' &&
+    b.source?.media_type === 'application/pdf' &&
+    b.source.type === 'base64'
+  ) {
+    return {
+      type: 'input_file',
+      filename: 'document.pdf',
+      file_data: `data:application/pdf;base64,${b.source.data}`,
+    };
+  }
+  throw new Problem('Unsupported content on Codex route. Use a Claude model for this input.');
+}
+
+function wireMessage(role: string, content: Json[]) {
+  return { type: 'message', role, content };
+}
+function wireCall(id: string, name: string, input: unknown, lite: boolean) {
+  return {
+    type: 'function_call',
+    call_id: id,
+    name,
+    arguments: JSON.stringify(input),
+    ...(lite ? { namespace: 'functions' } : {}),
+  };
+}
+
+// Fingerprint the same items Claude will send back on the next turn.
+export function replayHashes(output: Json[], lite: boolean) {
+  const hashes: string[] = [];
+  for (const item of output) {
+    if (item.type === 'reasoning') continue; // remains on the original socket
+    if (item.type === 'function_call')
+      hashes.push(
+        hash(JSON.stringify(wireCall(item.call_id, item.name, JSON.parse(item.arguments), lite))),
+      );
+    else if (item.type === 'message' && item.content?.every((part: Json) => part.type === 'output_text'))
+      hashes.push(
+        hash(
+          JSON.stringify(
+            wireMessage(
+              'assistant',
+              item.content.map((part: Json) => ({ type: 'output_text', text: part.text })),
+            ),
+          ),
+        ),
+      );
+    else return [];
+  }
+  return hashes;
+}
+
+export function translate(body: Json, model: Model, affinity: string) {
+  const input: Json[] = [];
+  const names = new Map<string, string>();
+  const referenced = new Set<string>();
+  const boundaries: Json[] = [];
+  const system = blocks(body.system).map((b) => inputPart(b));
+  if (!Array.isArray(body.messages)) throw new Problem('Expected a Messages request');
+  for (const message of body.messages) {
+    const { role } = message;
+    if (role !== 'assistant' && role !== 'user') throw new Problem('Invalid message role');
+    let parts: Json[] = [];
+    const flush = () => {
+      if (parts.length) input.push(wireMessage(role, parts));
+      parts = [];
+    };
+    for (const b of blocks(message.content)) {
+      if (b.type === 'thinking' || b.type === 'redacted_thinking') continue;
+      if (b.type === 'tool_use' && role === 'assistant') {
+        flush();
+        input.push(wireCall(b.id, wireName(b.name), b.input, !!model.use_responses_lite));
+      } else if (b.type === 'tool_result' && role === 'user') {
+        flush();
+        const result = blocks(b.content);
+        for (const part of result) if (part.type === 'tool_reference') referenced.add(part.tool_name);
+        const content = result.map((part) => inputPart(part));
+        if (b.is_error) content.unshift({ type: 'input_text', text: 'Tool execution failed:' });
+        const output = content.every((p) => p.type === 'input_text')
+          ? content.map((p) => p.text).join('\n')
+          : content;
+        input.push({ type: 'function_call_output', call_id: b.tool_use_id, output });
+      } else {
+        const part = inputPart(b, role === 'assistant');
+        if (role === 'user' && b.cache_control?.type === 'ephemeral' && part.type === 'input_text')
+          boundaries.push(part);
+        parts.push(part);
+      }
+    }
+    flush();
+  }
+  const definitions: Json[] = body.tools ?? [];
+  const search = definitions.some((t) => t.name === 'ToolSearch' && t.input_schema);
+  const functions: Json[] = [];
+  let hostedSearch = false;
+  for (const t of definitions) {
+    // Only translate the provider-defined search tool. Local WebSearch and MCP
+    // functions remain host calls. Don't broaden a restricted search request.
+    if (t.type === 'web_search_20250305' && t.name === 'web_search' && !t.input_schema) {
+      if (hostedSearch || Object.keys(t).some((k) => !['type', 'name', 'cache_control'].includes(k)))
+        throw new Problem('This hosted search policy cannot be preserved on Codex.');
+      hostedSearch = true;
+      continue;
+    }
+    if (t.defer_loading && search && !referenced.has(t.name) && t.name !== 'ToolSearch') continue;
+    if (!t.input_schema || !t.name)
+      throw new Problem(
+        'This server-hosted tool requires Claude. Local plugin and MCP tools are supported.',
+      );
+    const name = wireName(t.name);
+    if (names.has(name)) throw new Problem('Duplicate tool name');
+    names.set(name, t.name);
+    functions.push({
+      type: 'function',
+      name,
+      description: t.description ?? t.name,
+      parameters: t.input_schema,
+      strict: false,
+    });
+  }
+  const request: Json = {
+    model: model.slug,
+    store: false,
+    stream: true,
+    instructions: system.map((b) => b.text).join('\n\n'),
+    input,
+    prompt_cache_key: affinity,
+    include: ['reasoning.encrypted_content'],
+    tools:
+      model.use_responses_lite && functions.length
+        ? [{ type: 'namespace', name: 'functions', description: 'Claude Code tools', tools: functions }]
+        : functions,
+    parallel_tool_calls: !body.tool_choice?.disable_parallel_tool_use,
+  };
+  if (hostedSearch) request.tools.push({ type: 'web_search' });
+  // Preserve the implicit write slot. Never turn a Claude hour into a paid 12h write.
+  if (boundaries.length && model.use_responses_lite) {
+    request.prompt_cache_options = { mode: 'implicit', ttl: '30m' };
+    for (const part of boundaries.slice(-3)) part.prompt_cache_breakpoint = { mode: 'explicit' };
+  }
+  const choice = body.tool_choice;
+  if (choice?.type === 'tool' && hostedSearch && choice.name === 'web_search')
+    request.tool_choice = { type: 'web_search' };
+  else if (choice?.type === 'tool') {
+    if (!names.has(wireName(choice.name))) throw new Problem('Requested tool unavailable');
+    request.tool_choice = {
+      type: 'function',
+      name: wireName(choice.name),
+      ...(model.use_responses_lite ? { namespace: 'functions' } : {}),
+    };
+  } else if (choice?.type === 'any') request.tool_choice = 'required';
+  else if (choice?.type === 'none') request.tool_choice = 'none';
+  const level = resolveEffort(
+    body.output_config?.effort,
+    model.supported_reasoning_levels?.map((l) => l.effort) ?? ['low', 'medium', 'high'],
+  );
+  if (level.kind === 'unsupported') throw new Problem('Unsupported reasoning effort');
+  if (level.kind === 'mapped') request.reasoning = { effort: level.effort };
+  const format = body.output_config?.format ?? body.output_format;
+  if (format?.type === 'json_schema')
+    request.text = {
+      format: { type: 'json_schema', name: 'result', schema: format.schema, strict: true },
+    };
+  if (body.stop_sequences?.length)
+    throw new Problem('Custom stop sequences are not supported on this route');
+  return { request, names, level, hostedSearch };
+}
+
+export function finalContent(response: Json, names: Map<string, string>, hostedSearch = false): Json[] {
+  if (response.status !== 'completed' || !Array.isArray(response.output))
+    throw new Problem('Incomplete Codex response', 502, 'api_error');
+  const content: Json[] = [];
+  const ids = new Set<string>();
+  const sources = new Set<string>();
+  for (const item of response.output) {
+    if (item.type === 'reasoning') continue;
+    if (item.type === 'web_search_call' && hostedSearch && item.status === 'completed') continue;
+    if (item.type === 'message') {
+      for (const part of item.content ?? []) {
+        const text = part.type === 'refusal' ? part.refusal : part.text;
+        if (typeof text === 'string' && text) content.push({ type: 'text', text });
+        if (hostedSearch)
+          for (const a of part.annotations ?? []) {
+            if (
+              a.type === 'url_citation' &&
+              typeof a.url === 'string' &&
+              /^https?:\/\/[^\s<>]+$/.test(a.url)
+            )
+              sources.add(a.url);
+          }
+      }
+    } else if (item.type === 'function_call') {
+      const name = names.get(item.name);
+      const id = item.call_id;
+      if (
+        !name ||
+        typeof id !== 'string' ||
+        !id ||
+        ids.has(id) ||
+        (item.namespace && item.namespace !== 'functions')
+      )
+        throw new Problem('Invalid or unavailable Codex tool call', 502, 'api_error');
+      ids.add(id);
+      let input;
+      try {
+        input = JSON.parse(item.arguments);
+      } catch {}
+      if (!input || Array.isArray(input) || typeof input !== 'object')
+        throw new Problem('Invalid Codex function arguments', 502, 'api_error');
+      content.push({ type: 'tool_use', id, name, input });
+    } else throw new Problem('Unsupported Codex output item', 502, 'api_error');
+  }
+  if (sources.size)
+    content.push({
+      type: 'text',
+      text: '\n\nSources:\n' + [...sources].map((url) => `- <${url}>`).join('\n'),
+    });
+  if (!content.length) throw new Problem('Empty Codex response', 502, 'api_error');
+  return content;
+}
+
+export function message(id: string, model: string, content: Json[], usage: Json) {
+  return {
+    type: 'message',
+    role: 'assistant',
+    id,
+    model,
+    content,
+    usage,
+    stop_reason: content.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn',
+    stop_sequence: null,
+  };
+}
+
+// Text can stream early. Tool calls are emitted only from a validated terminal snapshot.
+export class Events {
+  private index = 0;
+  private printed = '';
+  constructor(
+    private send: (event: Json) => void,
+    id: string,
+    model: string,
+  ) {
+    send({
+      type: 'message_start',
+      message: {
+        id,
+        model,
+        type: 'message',
+        role: 'assistant',
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    });
+  }
+  text(delta: string) {
+    if (!delta) return;
+    if (!this.printed)
+      this.send({
+        type: 'content_block_start',
+        index: this.index,
+        content_block: { type: 'text', text: '' },
+      });
+    this.printed += delta;
+    this.send({
+      type: 'content_block_delta',
+      index: this.index,
+      delta: { type: 'text_delta', text: delta },
+    });
+  }
+  finish(msg: Json) {
+    const text = msg.content
+      .filter((b: Json) => b.type === 'text')
+      .map((b: Json) => b.text)
+      .join('');
+    if (!text.startsWith(this.printed)) throw new Problem('Inconsistent Codex stream', 502, 'api_error');
+    this.text(text.slice(this.printed.length));
+    if (this.printed) this.send({ type: 'content_block_stop', index: this.index++ });
+    for (const block of msg.content)
+      if (block.type === 'tool_use') {
+        this.send({
+          type: 'content_block_start',
+          index: this.index,
+          content_block: { ...block, input: {} },
+        });
+        this.send({
+          type: 'content_block_delta',
+          index: this.index,
+          delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) },
+        });
+        this.send({ type: 'content_block_stop', index: this.index++ });
+      }
+    this.send({
+      type: 'message_delta',
+      delta: {
+        stop_reason: msg.stop_reason,
+        stop_sequence: null,
+        safeguard_results: msg.safeguard_results,
+      },
+      usage: msg.usage,
+    });
+    this.send({ type: 'message_stop' });
+  }
+}
