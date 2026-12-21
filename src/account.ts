@@ -44,6 +44,7 @@ export async function models(
           slug,
           display_name,
           context_window,
+          max_context_window,
           use_responses_lite,
           supported_reasoning_levels,
           input_modalities,
@@ -51,7 +52,7 @@ export async function models(
         }: Model) => ({
           slug,
           display_name,
-          context_window,
+          context_window: context_window ?? max_context_window,
           use_responses_lite,
           supported_reasoning_levels,
           input_modalities,

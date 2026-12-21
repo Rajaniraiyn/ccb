@@ -102,6 +102,7 @@ async function fixture(ws = false, extra: Json[] = []) {
     new Transport(origin + '/responses', ws),
     origin,
     origin + '/images/generations',
+    async () => 'Fixture Auto Mode rules',
   );
   const post = (data: Json, headers: Record<string, string> = {}) =>
     fetch(gw.url + '/v1/messages', {
@@ -773,4 +774,58 @@ test('oversized user constraints cannot be dropped to get a verdict', async () =
   );
   expect(attempted).toBe(false);
   expect(result?.[0].status.tool_uses.a.reason).toBe('input_too_long');
+});
+
+test('compaction uses the model, instructions, effort and output cap Claude requested', async () => {
+  const other = { ...model, slug: 'gpt-summary', use_responses_lite: false };
+  const f = await fixture();
+  const g = await fixture(false, [other]);
+  try {
+    await g.post(prompt);
+    const summary = {
+      model: other.slug,
+      system: 'Original instructions',
+      messages: [...prompt.messages, { role: 'user', content: 'Summarize the conversation.' }],
+      output_config: { effort: 'high' },
+      max_tokens: 8192,
+      tools: [tool],
+    };
+    g.frames[0] = {
+      type: 'response.completed',
+      response: { ...completed([message]).response, model: 'served-model', max_output_tokens: 8192 },
+    };
+    await g.post(summary, { 'x-claude-code-compaction': 'manual' });
+    const sent = g.seen[1].body;
+    expect(sent.model).toBe(other.slug);
+    expect(sent.instructions).toBe(summary.system);
+    expect(sent.input.at(-1).content[0].text).toBe('Summarize the conversation.');
+    expect(sent.reasoning.effort).toBe('high');
+    expect(sent.max_output_tokens).toBe(8192);
+    expect(sent.tool_choice).toBe('none');
+    expect(sent.context_management).toBeUndefined();
+    expect(sent.previous_response_id).toBeUndefined();
+    const state = await Bun.file(join(g.dir, 'state.json')).json();
+    expect(state.compaction).toEqual({
+      trigger: 'manual',
+      requestedModel: other.slug,
+      servedModel: 'served-model',
+      requestedLimit: 8192,
+      reportedLimit: 8192,
+      outputTokens: 2,
+      stop: 'end_turn',
+    });
+    const native = { ...summary, model: 'claude-native' };
+    await f.post(native, { 'x-claude-code-compaction': 'auto' });
+    expect(f.seen[0].body).toEqual(native);
+    expect(f.seen[0].headers.get('x-claude-code-compaction')).toBe('auto');
+  } finally {
+    await f.close();
+    await g.close();
+  }
+});
+
+test('Claude output budgets are preserved on normal turns without inventing a limit', () => {
+  expect(translate(prompt, model, 'k').request.max_output_tokens).toBeUndefined();
+  expect(translate({ ...prompt, max_tokens: 32000 }, model, 'k').request.max_output_tokens).toBe(32000);
+  expect(() => translate({ ...prompt, max_tokens: 0 }, model, 'k')).toThrow();
 });

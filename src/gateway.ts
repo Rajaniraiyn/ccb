@@ -14,6 +14,7 @@ import {
   type Json,
 } from './protocol';
 import { Transport } from './transport';
+import { reviewInstructions } from './auto-mode';
 import { safeguards, reviewFormat } from './review';
 import { generateImage } from './images';
 
@@ -58,6 +59,7 @@ export async function launchGateway(
   injectedTransport?: Transport,
   native = 'https://api.anthropic.com',
   imageEndpoint?: string,
+  instructionsFor = reviewInstructions(dir),
 ) {
   const { catalog, reviewer, clientVersion } = await models(home);
   const transport = injectedTransport ?? new Transport(undefined, true, clientVersion);
@@ -73,6 +75,7 @@ export async function launchGateway(
     output: 0,
     reviews: 0,
     reviewTokens: 0,
+    reviewCached: 0,
     reviewedCalls: 0,
     flaggedCalls: 0,
     unavailableCalls: 0,
@@ -94,8 +97,10 @@ export async function launchGateway(
     status.output += messages.output_tokens;
     status.cached += messages.cache_read_input_tokens ?? 0;
     status.written += messages.cache_creation_input_tokens ?? 0;
-    if (review) status.reviewTokens += u.input_tokens + messages.output_tokens;
-    else status.lifetimes = openaiWrites;
+    if (review) {
+      status.reviewTokens += u.input_tokens + messages.output_tokens;
+      status.reviewCached += messages.cache_read_input_tokens ?? 0;
+    } else status.lifetimes = openaiWrites;
     return messages;
   }
   async function dispatch(...args: Parameters<Transport['run']>) {
@@ -201,9 +206,9 @@ export async function launchGateway(
         assertActive();
         const auth = await login();
         const requestClass = req.headers.get('x-claude-code-request-class');
-        const compact =
-          requestClass === 'compaction' ||
-          ['auto', 'manual', 'reactive'].includes(req.headers.get('x-claude-code-compaction') ?? '');
+        const trigger = req.headers.get('x-claude-code-compaction');
+        const knownTrigger = ['auto', 'manual', 'reactive'].includes(trigger ?? '');
+        const compact = requestClass === 'compaction' || knownTrigger;
         const key = hash(
           JSON.stringify([
             auth.account,
@@ -224,7 +229,12 @@ export async function launchGateway(
         const id = 'msg_' + crypto.randomUUID().replaceAll('-', '');
         const abort = new AbortController();
         const signal = AbortSignal.any([req.signal, abort.signal]);
-        const classify = async (instructions: string, evidence: string) => {
+        const classify = async (autoMode: Json, evidence: string) => {
+          const instructions = await instructionsFor(autoMode).catch((error) => {
+            status.reviewConfig = 'unavailable';
+            throw error;
+          });
+          status.reviewConfig = 'claude auto-mode config';
           const reviewModel = reviewer ?? model;
           status.reviewer = reviewModel.slug;
           status.reviews++;
@@ -284,6 +294,19 @@ export async function launchGateway(
             hostedSearch && request.tool_choice !== 'none',
           );
           const usage = account(answer);
+          status.servedModel = answer.model;
+          status.contextWindow = model.context_window;
+          if (compact) {
+            status.compaction = {
+              trigger: knownTrigger ? trigger : 'unspecified',
+              requestedModel: model.slug,
+              servedModel: answer.model,
+              requestedLimit: request.max_output_tokens,
+              reportedLimit: answer.max_output_tokens,
+              outputTokens: answer.usage?.output_tokens,
+              stop: stop ?? 'end_turn',
+            };
+          }
           assertActive();
           const response: Json = message(id, body.model, content, usage);
           if (stop) response.stop_reason = stop;

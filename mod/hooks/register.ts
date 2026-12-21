@@ -78,13 +78,26 @@ export const register: Register = (on) => {
   });
   on('command.run', { command: 'ccb' }, async ($) => {
     const s = JSON.parse(await $.fs.read(statePath));
+    const c = s.compaction;
     const text = [
       summary(s),
       s.paused ? 'Switch to Claude or restart ccb after the limit clears.' : '',
       `Last route: ${s.route} ${s.effort ?? ''} ${s.transport ?? ''}${s.continued ? ' · continued' : ''}`.trim(),
+      s.contextWindow
+        ? `Codex model: ${s.servedModel ?? 'unreported'} · catalog window ${s.contextWindow}`
+        : '',
+      c
+        ? `Last compaction: ${c.trigger} · requested ${c.requestedModel} · served ${c.servedModel ?? 'unreported'} · ${c.stop}`
+        : '',
+      c
+        ? `Summary output: ${c.outputTokens ?? 'unknown'} tokens · requested cap ${c.requestedLimit ?? 'default'} · reported cap ${c.reportedLimit ?? 'unreported'}`
+        : '',
       `Input ${s.input} · cache read ${s.cached} · cache write ${s.written} · output ${s.output}`,
       s.lifetimes ? `Last writes: 30m ${s.lifetimes['30m']} · 12h ${s.lifetimes['12h']}` : '',
       `Auto reviews: ${s.reviews}${s.reviewer ? ` via ${s.reviewer}` : ''} (${s.reviewTokens} tokens) · images: ${s.images}`,
+      s.reviewConfig
+        ? `Review rules: ${s.reviewConfig} · ${s.reviewCached ?? 0} cached review tokens`
+        : '',
       s.reviewedCalls
         ? `Tool decisions: ${s.reviewedCalls} total · ${s.flaggedCalls} flagged · ${s.unavailableCalls} unavailable`
         : '',

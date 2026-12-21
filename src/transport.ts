@@ -42,7 +42,7 @@ export function upstreamError(data: Json, status = 502) {
   const param =
     status === 400 &&
     typeof field === 'string' &&
-    /^(?:prompt_cache_options|prompt_cache_key|tool_choice|tools|input|reasoning|text|include|parallel_tool_calls|previous_response_id|model)(?:\.(?:namespace|name|type|format|effort|context|schema))?$/.test(
+    /^(?:max_output_tokens|prompt_cache_options|prompt_cache_key|tool_choice|tools|input|reasoning|text|include|parallel_tool_calls|previous_response_id|model)(?:\.(?:namespace|name|type|format|effort|context|schema))?$/.test(
       field,
     )
       ? ` on ${field}`

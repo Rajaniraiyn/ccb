@@ -27,3 +27,23 @@ export function resolveEffort(requested: string | undefined, supported: readonly
   }
   return { kind: 'unsupported', requested } as const;
 }
+
+// Claude takes a single window for unknown model IDs at process startup.
+// Use the selected model when known. A saved picker selection isn't in argv.
+export function launchWindow(
+  catalog: { slug: string; context_window: number }[],
+  args: string[],
+  envModel?: string,
+) {
+  let model = envModel;
+  for (let i = 0; i < args.length && args[i] !== '--'; i++) {
+    if (args[i] === '--model') model = args[++i];
+    else if (args[i].startsWith('--model=')) model = args[i].slice('--model='.length);
+  }
+  const valid = catalog.filter((m) => Number.isSafeInteger(m.context_window) && m.context_window > 0);
+  const selected = valid.find((m) => m.slug === model);
+  return (
+    selected?.context_window ??
+    (valid.length ? Math.min(...valid.map((m) => m.context_window)) : undefined)
+  );
+}

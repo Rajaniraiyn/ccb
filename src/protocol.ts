@@ -5,6 +5,7 @@ export type Model = {
   slug: string;
   display_name: string;
   context_window: number;
+  max_context_window?: number;
   use_responses_lite?: boolean;
   input_modalities?: string[];
   supports_search_tool?: boolean;
@@ -235,6 +236,13 @@ export function translate(body: Json, model: Model, affinity: string) {
         : functions,
     parallel_tool_calls: !body.tool_choice?.disable_parallel_tool_use,
   };
+  // Claude owns summary requests and their output budgets. Codex counts reasoning
+  // tokens against this cap too. Never silently raise a small caller-supplied limit.
+  if (body.max_tokens !== undefined) {
+    if (!Number.isSafeInteger(body.max_tokens) || body.max_tokens < 1)
+      throw new Problem('Expected a positive max_tokens value.');
+    request.max_output_tokens = body.max_tokens;
+  }
   if (hostedSearch) request.tools.push({ type: 'web_search' });
   if (choice?.type === 'tool' && hostedSearch && choice.name === 'web_search')
     request.tool_choice = { type: 'web_search' };

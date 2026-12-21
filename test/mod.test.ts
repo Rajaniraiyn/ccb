@@ -52,3 +52,25 @@ test('image execution sends only prompt and size, never the session or a disk pa
   expect(JSON.parse(sent)).toEqual({ prompt: 'a square' });
   expect(response.result.path).toBe('fixture.png');
 });
+
+test('ccb separates requested and reported compaction limits and models', async () => {
+  const run = hook('command.run', 'ccb');
+  const fs = {
+    read: async () =>
+      JSON.stringify({
+        models: [],
+        compaction: {
+          trigger: 'manual',
+          requestedModel: 'gpt-test',
+          servedModel: 'gpt-served',
+          requestedLimit: 8192,
+          reportedLimit: 4096,
+          outputTokens: 367,
+          stop: 'end_turn',
+        },
+      }),
+  };
+  const { text } = await run({ fs });
+  expect(text).toContain('requested gpt-test · served gpt-served');
+  expect(text).toContain('367 tokens · requested cap 8192 · reported cap 4096');
+});

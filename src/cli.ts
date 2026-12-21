@@ -1,4 +1,4 @@
-import { defaultEffort } from './mapping';
+import { defaultEffort, launchWindow } from './mapping';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -42,12 +42,8 @@ async function main(args: string[]) {
         JSON.stringify({ modelPicker: { options, replaceBuiltInOptions: false } }),
       );
     }
-    // Claude applies this only to unrecognized models when normal compaction is on.
-    const windows = gateway.catalog
-      .map((m) => m.context_window)
-      .filter((n) => Number.isSafeInteger(n) && n > 0);
-    if (windows.length && !env.DISABLE_COMPACT)
-      env.CLAUDE_CODE_MAX_CONTEXT_TOKENS ??= String(Math.min(...windows));
+    const window = launchWindow(gateway.catalog, args, env.ANTHROPIC_MODEL);
+    if (window && !env.DISABLE_COMPACT) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS ??= String(window);
     env.NO_PROXY = env.no_proxy = [env.NO_PROXY, env.no_proxy, '127.0.0.1', 'localhost']
       .filter(Boolean)
       .join(',');
